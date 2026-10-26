@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mavlink-device-agent-service/mavframe"
@@ -34,6 +35,12 @@ type Agent struct {
 
 	stop chan struct{}
 	once sync.Once
+
+	log logger
+
+	sent       atomic.Uint64
+	dropped    atomic.Uint64
+	reconnects atomic.Uint64
 
 	mu   sync.Mutex
 	sess *session
@@ -155,21 +162,31 @@ func (a *Agent) localLoop() {
 func (a *Agent) sendOrDrop(frame []byte) {
 	sess := a.currentSession()
 	if sess == nil {
+		a.addDrop()
 		return
 	}
-	_ = sess.write(tunnel.Data{Session: 0, Payload: frame})
+	if err := sess.write(tunnel.Data{Session: 0, Payload: frame}); err != nil {
+		a.addDrop()
+		return
+	}
+	a.addSent()
 }
 
 func (a *Agent) connectLoop() {
 	attempt := 0
+	prev := false
 	for {
 		if a.stopped() {
 			return
+		}
+		if prev {
+			a.addReconnect()
 		}
 		ok := a.runSession()
 		if a.stopped() {
 			return
 		}
+		prev = ok
 		if ok {
 			attempt = 0
 		}
@@ -207,6 +224,7 @@ func (a *Agent) runSession() bool {
 	if err := writeFull(conn, hello); err != nil {
 		return false
 	}
+	a.log.event("event", "connected", "id", a.cfg.ID)
 
 	sess := &session{conn: conn, alive: make(chan struct{}, 1)}
 	a.mu.Lock()
@@ -218,6 +236,7 @@ func (a *Agent) runSession() bool {
 			a.sess = nil
 		}
 		a.mu.Unlock()
+		a.log.event("event", "disconnected", "id", a.cfg.ID)
 	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -248,6 +267,7 @@ func (a *Agent) readRouter(sess *session) error {
 		case tunnel.Data:
 			sess.touch()
 			if _, err := a.link.Write(m.Payload); err != nil {
+				a.addDrop()
 				return err
 			}
 		case tunnel.Health:
