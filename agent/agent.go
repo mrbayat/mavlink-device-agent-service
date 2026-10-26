@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"mavlink-device-agent-service/internal/mavframe"
+	"mavlink-device-agent-service/mavframe"
 	"mavlink-device-router-service/tunnel"
 )
 

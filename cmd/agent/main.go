@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"mavlink-device-agent-service/internal/agent"
+	"mavlink-device-agent-service/agent"
 )
 
 func main() {

@@ -2,7 +2,6 @@ package agent
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -71,12 +70,7 @@ link:
 }
 
 func TestExampleConfigShape(t *testing.T) {
-	root, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(root, "..", "..", "configs", "agent.example.yaml")
-	f, err := Load(path)
+	f, err := Load(filepath.Join("..", "configs", "agent.example.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
