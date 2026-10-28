@@ -104,23 +104,29 @@ func (e *env) startRouter(t *testing.T, grants [][2]string) *router.Router {
 
 func (e *env) routerFile(t *testing.T, grants [][2]string) *router.File {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "policy.yaml")
-	var b string
-	b += "identities:\n"
+	dir := t.TempDir()
+	var idents string
+	idents += "identities:\n"
 	for id, fp := range e.fps {
-		b += fmt.Sprintf("  - id: %s\n    role: %s\n    fingerprint: %s\n", id, e.roles[id], fp)
+		idents += fmt.Sprintf("  - id: %s\n    role: %s\n    fingerprint: %s\n", id, e.roles[id], fp)
 	}
-	b += "grants:\n"
+	var gbody string
+	gbody += "grants:\n"
 	if len(grants) == 0 {
-		b += "  []\n"
+		gbody += "  []\n"
 	}
 	for _, g := range grants {
-		b += fmt.Sprintf("  - device: %s\n    gcs: %s\n    mode: full-duplex\n", g[0], g[1])
+		gbody += fmt.Sprintf("  - device: %s\n    gcs: %s\n    mode: full-duplex\n", g[0], g[1])
 	}
-	if err := os.WriteFile(path, []byte(b), 0o644); err != nil {
+	identPath := filepath.Join(dir, "identities.yaml")
+	grantPath := filepath.Join(dir, "grants.yaml")
+	if err := os.WriteFile(identPath, []byte(idents), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f, err := router.LoadPolicy(path)
+	if err := os.WriteFile(grantPath, []byte(gbody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := router.LoadFiles(identPath, grantPath)
 	if err != nil {
 		t.Fatal(err)
 	}
