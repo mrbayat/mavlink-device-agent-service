@@ -1,5 +1,7 @@
 # بسته‌بندی Agent (فاز ۳۰–۳۲)
 
+نصب روی Pi و هویت per-device: [`OPS.md`](OPS.md).
+
 باینری `linux/arm64` و بستهٔ `.deb` را روی Mac یا Linux میزبان بساز. ماژول Router هم‌جوار (`../mavlink-device-router-service`) باید در همین درخت ریپو باشد.
 
 پیش‌نیاز deb: باینری `nfpm` در `PATH`  
@@ -33,5 +35,3 @@ make deb
 | گواهی‌ها | ساخته نمی‌شوند | `/etc/mavlink-device-agent/certs/` |
 
 `postinst` کاربر سیستم `mavlink-agent` (گروه مکمل `dialout` در صورت وجود) را می‌سازد و سرویس را `enable` می‌کند، بدون `start`. روی آپدیت، `agent.yaml` موجود دست نمی‌خورد (`config` / `noreplace`). روی `purge` فقط unit را `disable` می‌کند؛ کاربر و گواهی‌ها پاک نمی‌شوند.
-
-بعد از `dpkg -i`، cert را در `/etc/mavlink-device-agent/certs/` بگذار، `id` را در `agent.yaml` ویرایش کن، سپس `systemctl start mavlink-device-agent`. جزئیات عملیات فاز ۳۳ است.
