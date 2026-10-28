@@ -1,0 +1,15 @@
+router: mavlink.router.oracium.ir:8086
+server_name: mavlink.router.oracium.ir
+ca_file: /etc/mavlink-device-agent/certs/ca.pem
+cert_file: /etc/mavlink-device-agent/certs/client.pem
+key_file: /etc/mavlink-device-agent/certs/client.key
+id: device-a
+link:
+  mode: udp
+  udp_mode: client
+  address: 127.0.0.1:14550
+# Serial alternative (commented):
+# link:
+#   mode: serial
+#   device: /dev/ttyUSB0
+#   baud: 57600

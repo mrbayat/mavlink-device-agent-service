@@ -1,13 +1,31 @@
-# Draft for phase 32. This file is not packaged in phase 30.
+# Draft for phase 32. nfpm pkg is not a phase 31 deliverable.
 name: mavlink-device-agent
 arch: arm64
 platform: linux
 # nfpm substitutes ${VERSION} from the environment. Default source is the
-# service-root VERSION file (currently 0.1.0).
+# service-root VERSION file.
 version: ${VERSION}
 contents:
-  # TODO phase 32: unit, config example, certs directory
   - src: dist/mavlink-device-agent
     dst: /usr/bin/mavlink-device-agent
     file_info:
       mode: 0755
+  - src: packaging/mavlink-device-agent.service
+    dst: /lib/systemd/system/mavlink-device-agent.service
+    file_info:
+      mode: 0644
+  - src: packaging/agent.yaml.example
+    dst: /usr/share/mavlink-device-agent/agent.yaml.example
+    file_info:
+      mode: 0644
+  # First install copies this file; upgrades must not overwrite a live config.
+  - src: packaging/agent.yaml.example
+    dst: /etc/mavlink-device-agent/agent.yaml
+    type: config|noreplace
+    file_info:
+      mode: 0640
+  # TODO phase 32: owner mavlink-agent after postinst creates the user.
+  - dst: /etc/mavlink-device-agent/certs
+    type: dir
+    file_info:
+      mode: 0750

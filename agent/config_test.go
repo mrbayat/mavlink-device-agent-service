@@ -79,6 +79,16 @@ func TestExampleConfigShape(t *testing.T) {
 	}
 }
 
+func TestPackagingExampleConfigShape(t *testing.T) {
+	f, err := Load(filepath.Join("..", "packaging", "agent.yaml.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Router != "mavlink.router.oracium.ir:8086" || f.ID != "device-a" || f.Link.Mode != modeUDP {
+		t.Fatalf("packaging example = %+v", f)
+	}
+}
+
 func TestBrokenYAML(t *testing.T) {
 	mustReject(t, "not: [ yaml")
 }

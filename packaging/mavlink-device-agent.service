@@ -1,0 +1,18 @@
+[Unit]
+Description=MAVLink device agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mavlink-agent
+Group=mavlink-agent
+SupplementaryGroups=dialout
+ExecStart=/usr/bin/mavlink-device-agent --config /etc/mavlink-device-agent/agent.yaml
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
