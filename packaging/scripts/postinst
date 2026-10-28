@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+if ! getent passwd mavlink-agent >/dev/null 2>&1; then
+  useradd --system --home /nonexistent --shell /usr/sbin/nologin --user-group mavlink-agent
+fi
+
+if getent group dialout >/dev/null 2>&1; then
+  usermod -aG dialout mavlink-agent
+fi
+
+if [ -d /etc/mavlink-device-agent ]; then
+  chown -R mavlink-agent:mavlink-agent /etc/mavlink-device-agent
+fi
+if [ -d /etc/mavlink-device-agent/certs ]; then
+  chmod 0750 /etc/mavlink-device-agent/certs
+fi
+if [ -f /etc/mavlink-device-agent/agent.yaml ]; then
+  chmod 0640 /etc/mavlink-device-agent/agent.yaml
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable mavlink-device-agent.service >/dev/null 2>&1 || true
+fi
+
+exit 0

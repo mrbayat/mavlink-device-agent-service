@@ -1,10 +1,11 @@
-# Draft for phase 32. nfpm pkg is not a phase 31 deliverable.
 name: mavlink-device-agent
 arch: arm64
 platform: linux
-# nfpm substitutes ${VERSION} from the environment. Default source is the
-# service-root VERSION file.
 version: ${VERSION}
+section: net
+priority: optional
+maintainer: Oracium <dev@oracium.ir>
+description: Forwards local MAVLink frames to the device router over mTLS.
 contents:
   - src: dist/mavlink-device-agent
     dst: /usr/bin/mavlink-device-agent
@@ -18,14 +19,16 @@ contents:
     dst: /usr/share/mavlink-device-agent/agent.yaml.example
     file_info:
       mode: 0644
-  # First install copies this file; upgrades must not overwrite a live config.
   - src: packaging/agent.yaml.example
     dst: /etc/mavlink-device-agent/agent.yaml
     type: config|noreplace
     file_info:
       mode: 0640
-  # TODO phase 32: owner mavlink-agent after postinst creates the user.
   - dst: /etc/mavlink-device-agent/certs
     type: dir
     file_info:
       mode: 0750
+scripts:
+  postinstall: packaging/scripts/postinst
+  preremove: packaging/scripts/prerm
+  postremove: packaging/scripts/postrm
