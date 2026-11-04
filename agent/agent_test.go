@@ -116,7 +116,7 @@ func (e *env) routerFile(t *testing.T, grants [][2]string) *router.File {
 		gbody += "  []\n"
 	}
 	for _, g := range grants {
-		gbody += fmt.Sprintf("  - device: %s\n    gcs: %s\n    mode: full-duplex\n", g[0], g[1])
+		gbody += fmt.Sprintf("  - dm_link: %s\n    gcs: %s\n    mode: full-duplex\n", g[0], g[1])
 	}
 	identPath := filepath.Join(dir, "identities.yaml")
 	grantPath := filepath.Join(dir, "grants.yaml")
@@ -220,10 +220,10 @@ func (c *gcsClient) readNone(t *testing.T, d time.Duration) {
 
 func openOK(t *testing.T, gcs *gcsClient, deviceID string) uint32 {
 	t.Helper()
-	gcs.write(t, tunnel.OpenSession{DeviceID: deviceID})
+	gcs.write(t, tunnel.OpenSession{DMLinkID: deviceID})
 	msg := gcs.read(t)
 	ok, good := msg.(tunnel.SessionOK)
-	if !good || ok.Session == 0 || ok.DeviceID != deviceID {
+	if !good || ok.Session == 0 || ok.DMLinkID != deviceID {
 		t.Fatalf("SESSION_OK = %#v", msg)
 	}
 	return ok.Session
@@ -414,7 +414,7 @@ func (p *cutProxy) Close() error {
 }
 
 func TestLocalFrameRoundTrip(t *testing.T) {
-	e := setupEnv(t, idRec{"device-a", mtls.RoleDevice}, idRec{"gcs-a", mtls.RoleGCS})
+	e := setupEnv(t, idRec{"device-a", mtls.RoleDMLink}, idRec{"gcs-a", mtls.RoleGCS})
 	r := e.startRouter(t, [][2]string{{"device-a", "gcs-a"}})
 	gcs := dialGCS(t, r, e, "gcs-a")
 
@@ -445,7 +445,7 @@ func TestLocalFrameRoundTrip(t *testing.T) {
 }
 
 func TestReconnectDropsOfflineFrames(t *testing.T) {
-	e := setupEnv(t, idRec{"device-a", mtls.RoleDevice}, idRec{"gcs-a", mtls.RoleGCS})
+	e := setupEnv(t, idRec{"device-a", mtls.RoleDMLink}, idRec{"gcs-a", mtls.RoleGCS})
 	r := e.startRouter(t, [][2]string{{"device-a", "gcs-a"}})
 	proxy := startProxy(t, r.Addr().String())
 	gcs := dialGCS(t, r, e, "gcs-a")
@@ -467,6 +467,11 @@ func TestReconnectDropsOfflineFrames(t *testing.T) {
 	proxy.cut()
 	hold.waitStarted(t)
 	waitDisconnected(t, r, "device-a")
+	msg := gcs.read(t)
+	closed, ok := msg.(tunnel.Close)
+	if !ok || closed.Reason != tunnel.CloseNormal {
+		t.Fatalf("close = %#v", msg)
+	}
 
 	dropped := mustHex(t, heartbeatV2Hex)
 	if _, err := toAgent.Write(dropped); err != nil {
@@ -489,7 +494,7 @@ func TestReconnectDropsOfflineFrames(t *testing.T) {
 }
 
 func TestForeignCANotRegistered(t *testing.T) {
-	e := setupEnv(t, idRec{"device-a", mtls.RoleDevice}, idRec{"gcs-a", mtls.RoleGCS})
+	e := setupEnv(t, idRec{"device-a", mtls.RoleDMLink}, idRec{"gcs-a", mtls.RoleGCS})
 	r := e.startRouter(t, [][2]string{{"device-a", "gcs-a"}})
 
 	otherDir := filepath.Join(e.dir, "other-ca")
@@ -497,7 +502,7 @@ func TestForeignCANotRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := other.IssueClient(filepath.Join(e.dir, "foreign"), "device-a", mtls.RoleDevice, devcert.LeafValidity()); err != nil {
+	if _, err := other.IssueClient(filepath.Join(e.dir, "foreign"), "device-a", mtls.RoleDMLink, devcert.LeafValidity()); err != nil {
 		t.Fatal(err)
 	}
 	foreign, err := tls.LoadX509KeyPair(
@@ -527,7 +532,7 @@ func TestForeignCANotRegistered(t *testing.T) {
 }
 
 func TestUDPDatagramReachesRouter(t *testing.T) {
-	e := setupEnv(t, idRec{"device-a", mtls.RoleDevice}, idRec{"gcs-a", mtls.RoleGCS})
+	e := setupEnv(t, idRec{"device-a", mtls.RoleDMLink}, idRec{"gcs-a", mtls.RoleGCS})
 	r := e.startRouter(t, [][2]string{{"device-a", "gcs-a"}})
 	gcs := dialGCS(t, r, e, "gcs-a")
 
@@ -561,7 +566,7 @@ func TestUDPDatagramReachesRouter(t *testing.T) {
 }
 
 func TestSerialFakeStream(t *testing.T) {
-	e := setupEnv(t, idRec{"device-a", mtls.RoleDevice}, idRec{"gcs-a", mtls.RoleGCS})
+	e := setupEnv(t, idRec{"device-a", mtls.RoleDMLink}, idRec{"gcs-a", mtls.RoleGCS})
 	r := e.startRouter(t, [][2]string{{"device-a", "gcs-a"}})
 	gcs := dialGCS(t, r, e, "gcs-a")
 
@@ -647,7 +652,7 @@ func TestBackoffSequenceUsesSleeper(t *testing.T) {
 }
 
 func TestLoadTLSLeavesVerifyOn(t *testing.T) {
-	e := setupEnv(t, idRec{"device-a", mtls.RoleDevice})
+	e := setupEnv(t, idRec{"device-a", mtls.RoleDMLink})
 	cfg, err := LoadTLS(&File{
 		CAFile:     e.caFile,
 		CertFile:   filepath.Join(e.dir, "device-a", "client.pem"),

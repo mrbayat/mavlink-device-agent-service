@@ -4,7 +4,12 @@ ca_file: ca.pem
 cert_file: client.pem
 key_file: client.key
 id: device-a
+identifier: 1000
 link:
   mode: udp
   udp_mode: client
   address: 127.0.0.1:14550
+# link:
+#     mode: serial
+#     device: /dev/ttyUSB0
+#     baud: 57600

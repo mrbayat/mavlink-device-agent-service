@@ -7,8 +7,10 @@
 فرمان:
 
 ```text
-go run ./cmd/agent --config configs/agent.example.yaml
+go run ./cmd/agent
 ```
+
+تنظیم اتصال در `configs/local-agent.yaml` است. سه فایل `ca.pem`، `client.pem` و `client.key` را در `certs/` بگذار؛ این پوشه در git نیست. `--config` هنوز مسیر دیگری را قبول می‌کند.
 
 تست:
 

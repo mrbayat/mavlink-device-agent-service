@@ -217,7 +217,7 @@ func (a *Agent) runSession() bool {
 	}
 	defer conn.Close()
 
-	hello, err := tunnel.Encode(tunnel.Hello{Role: tunnel.RoleDevice, ID: a.cfg.ID})
+	hello, err := tunnel.Encode(tunnel.Hello{Role: tunnel.RoleDMLink, ID: a.cfg.ID})
 	if err != nil {
 		return false
 	}
