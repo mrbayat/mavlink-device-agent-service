@@ -1,0 +1,31 @@
+# Phase 0 D5 — MediaMTX on Docker Desktop for Mac (no host networking).
+#
+# Before start:
+#   export MTX_WEBRTCADDITIONALHOSTS="$(ipconfig getifaddr en0)"
+#   # Apple Silicon and Intel Macs both use en0 for Wi‑Fi/Ethernet typically.
+#   # Verify: ipconfig getifaddr en0
+#
+# Then:
+#   docker compose -f docker-compose.mediamtx-dev.yaml up
+#
+# Ports:
+#   8890/udp  SRT ingest
+#   8889/tcp  WebRTC / WHEP HTTP
+#   8189/udp  WebRTC ICE
+#   9997/tcp  Control API (localhost useful)
+
+services:
+  mediamtx:
+    image: bluenviron/mediamtx:1.12.2
+    container_name: mavlink-mediamtx-dev
+    restart: unless-stopped
+    ports:
+      - "8890:8890/udp"
+      - "8889:8889/tcp"
+      - "8189:8189/udp"
+      - "9997:9997/tcp"
+    environment:
+      # MediaMTX accepts env overrides; force LAN ICE host for Docker Desktop.
+      MTX_WEBRTCADDITIONALHOSTS: ${MTX_WEBRTCADDITIONALHOSTS:-}
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro

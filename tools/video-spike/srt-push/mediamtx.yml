@@ -1,0 +1,55 @@
+###############################################
+# Phase 0 D5 — MediaMTX dev (no auth). Mac Docker Desktop friendly.
+# Set webrtcAdditionalHosts to the Mac LAN IP before starting compose.
+# Example: ipconfig getifaddr en0  ->  192.168.1.42
+###############################################
+
+logLevel: info
+logDestinations: [stdout]
+
+# Dev: allow anonymous publish/read on any path.
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+        path:
+      - action: read
+        path:
+      - action: playback
+        path:
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: api
+      - action: metrics
+      - action: pprof
+
+api: true
+apiAddress: :9997
+
+rtsp: false
+rtmp: false
+hls: false
+
+webrtc: true
+webrtcAddress: :8889
+webrtcEncryption: false
+# v1.12.2 key is singular webrtcAllowOrigin (string). webrtcAllowOrigins (list) is
+# UNKNOWN and crash-loops the container — do not use it.
+webrtcAllowOrigin: "*"
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: ""
+webrtcIPsFromInterfaces: true
+# IMPORTANT on Docker Desktop for Mac: put the host LAN IP here so ICE candidates
+# are reachable from the Pi / other machines. Compose sets MTX_WEBRTCADDITIONALHOSTS.
+webrtcAdditionalHosts: []
+
+srt: true
+srtAddress: :8890
+
+paths:
+  all_others:

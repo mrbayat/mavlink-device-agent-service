@@ -1,0 +1,7 @@
+out/
+**/__pycache__/
+*.pyc
+srt-push/srt-push
+srt-push/srt-push-linux-arm64
+srt-push/srt-push-linux-amd64
+.mediamtx-default-*.yml
