@@ -1,0 +1,11 @@
+Driver Info:
+	Driver name      : uvcvideo
+	Card type        : GENERAL - UVC
+	Bus info         : usb-0000:01:00.0-1.2
+	Driver version   : 6.1.21
+	Capabilities     : 0x84a00001
+		Video Capture
+		Streaming
+Format Video Capture:
+	Width/Height      : 1280/720
+	Pixel Format      : 'MJPG' (Motion-JPEG)

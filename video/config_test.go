@@ -1,0 +1,72 @@
+package video
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestValidateStreamID(t *testing.T) {
+	if err := ValidateStreamID("publish:dm/pi01/cam0"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "dm/pi01/cam0", "publish:foo/bar", "publish:dm//cam0", "read:dm/a/cam0"} {
+		if err := ValidateStreamID(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+}
+
+func TestLoadDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video.yaml")
+	content := []byte(`
+video:
+  srt:
+    address: "192.168.1.10:8890"
+    streamid: "publish:dm/pi01/cam0"
+`)
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f.Enabled || f.Width != 1280 || f.BitrateBPS != 2500000 || f.GOP != 20 {
+		t.Fatalf("%+v", f)
+	}
+	if f.Latency != 120*time.Millisecond || f.StallTimeout != 3*time.Second {
+		t.Fatalf("timeouts %+v", f)
+	}
+	if f.CameraDevice != "auto" || f.IDRMethod != "control" {
+		t.Fatalf("%+v", f)
+	}
+	if f.QueueMS != 500 {
+		t.Fatalf("queue_ms=%d", f.QueueMS)
+	}
+	cap := f.QueueCap()
+	if cap < 64 || cap != QueueCapChunks(2500000, 500) {
+		t.Fatalf("queue cap=%d", cap)
+	}
+}
+
+func TestQueueCapChunks(t *testing.T) {
+	if QueueCapChunks(2500000, 500) < 64 {
+		t.Fatal("min 64")
+	}
+	// tiny bitrate still floors at 64
+	if QueueCapChunks(1000, 500) != 64 {
+		t.Fatal(QueueCapChunks(1000, 500))
+	}
+}
+
+func TestLoadRejectsBadAddress(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video.yaml")
+	_ = os.WriteFile(path, []byte("video:\n  srt:\n    address: bad\n    streamid: publish:dm/a/cam0\n"), 0o644)
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected error")
+	}
+}

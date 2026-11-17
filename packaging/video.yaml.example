@@ -1,0 +1,21 @@
+# Phase 2 — agent video (separate file; MAVLink agent.yaml untouched)
+video:
+  enabled: true
+  camera:
+    device: auto
+    width: 1280
+    height: 720
+    fps: 30
+  encoder:
+    bitrate_bps: 2500000
+    gop: 20
+  srt:
+    # Mac LAN IP running mavlink-device-video-service
+    address: "192.168.1.10:8890"
+    streamid: "publish:dm/pi01/cam0"
+    latency_ms: 120
+    passphrase: ""
+    queue_ms: 500          # send-queue depth ≈ 0.5 s at bitrate_bps (min 64 chunks)
+  runtime_dir: ""
+  stall_timeout: 3s
+  status_interval: 10s

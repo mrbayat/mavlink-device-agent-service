@@ -1,0 +1,6 @@
+Driver Info:
+	Driver name      : uvcvideo
+	Card type        : GENERAL - UVC
+	Bus info         : usb-0000:01:00.0-1.2
+	Capabilities     : 0x04a00000
+		Metadata Capture

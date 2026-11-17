@@ -1,0 +1,23 @@
+[Unit]
+Description=MAVLink device agent video (SRT publish)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mavlink-agent
+Group=mavlink-agent
+# Camera access (same user model as MAVLink agent; video group for /dev/video*).
+SupplementaryGroups=dialout video
+ExecStart=/usr/bin/mavlink-device-agent video --config /etc/mavlink-device-agent/video.yaml
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+RuntimeDirectory=mavlink-device-agent-video
+RuntimeDirectoryMode=0700
+# Phase 4 will add CPUQuota / MemoryMax / CPUAffinity / Nice / IOSchedulingClass here.
+# Do not set resource limits in Phase 2.
+
+[Install]
+WantedBy=multi-user.target

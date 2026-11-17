@@ -1,0 +1,3 @@
+GENERAL - UVC: GENERAL - UVC (usb-0000:01:00.0-1.2):
+	/dev/video0
+	/dev/video1
