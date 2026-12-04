@@ -589,6 +589,78 @@ func TestSerialFakeStream(t *testing.T) {
 	}
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestSerialReopensAfterLinkError(t *testing.T) {
+	e := setupEnv(t, idRec{"device-a", mtls.RoleDMLink}, idRec{"gcs-a", mtls.RoleGCS})
+	r := e.startRouter(t, [][2]string{{"device-a", "gcs-a"}})
+	gcs := dialGCS(t, r, e, "gcs-a")
+
+	first, firstIn, _ := newPipes()
+	second, secondIn, _ := newPipes()
+	links := make(chan io.ReadWriteCloser, 2)
+	links <- first
+	links <- second
+	var opens sync.WaitGroup
+	opens.Add(2)
+	logs := &lockedBuffer{}
+
+	cfg := e.agentFile(r.Addr().String())
+	cfg.Link = LinkConfig{Mode: modeSerial, Device: "/dev/fake", Baud: 115200}
+	startAgent(t, cfg, e.deviceTLS("device-a"), WithLog(logs), WithSleeper(func(time.Duration) {}),
+		WithSerialOpen(func(string, int) (io.ReadWriteCloser, error) {
+			select {
+			case l := <-links:
+				opens.Done()
+				return l, nil
+			default:
+				return nil, errors.New("no more links")
+			}
+		}))
+
+	waitRouter(t, r, "device-a")
+	sid := openOK(t, gcs, "device-a")
+	frame := heartbeat(t)
+	if _, err := firstIn.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	if got := gcs.read(t).(tunnel.Data); got.Session != sid || !bytes.Equal(got.Payload, frame) {
+		t.Fatalf("first link = %#v", got)
+	}
+
+	_ = firstIn.Close()
+	opens.Wait()
+	if _, err := secondIn.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	if got := gcs.read(t).(tunnel.Data); got.Session != sid || !bytes.Equal(got.Payload, frame) {
+		t.Fatalf("reopened link = %#v", got)
+	}
+	if !r.Connected("device-a") {
+		t.Fatal("router session dropped during link reopen")
+	}
+	for _, want := range []string{"event=link_error", "event=link_opened"} {
+		if !bytes.Contains([]byte(logs.String()), []byte(want)) {
+			t.Fatalf("log missing %q:\n%s", want, logs.String())
+		}
+	}
+}
+
 func TestBackoffSequenceUsesSleeper(t *testing.T) {
 	var mu sync.Mutex
 	var got []time.Duration

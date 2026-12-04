@@ -13,17 +13,21 @@ func configureTTY(fd, baud int) error {
 	if err := ioctlTermios(fd, syscall.TCGETS, &t); err != nil {
 		return err
 	}
-	t.Iflag &^= syscall.IGNBRK | syscall.BRKINT | syscall.PARMRK | syscall.ISTRIP | syscall.INLCR | syscall.IGNCR | syscall.ICRNL | syscall.IXON
+	t.Iflag &^= syscall.IGNBRK | syscall.BRKINT | syscall.PARMRK | syscall.ISTRIP | syscall.INLCR | syscall.IGNCR | syscall.ICRNL |
+		syscall.IXON | syscall.IXOFF | syscall.IXANY | syscall.INPCK
 	t.Oflag &^= syscall.OPOST
 	t.Lflag &^= syscall.ECHO | syscall.ECHONL | syscall.ICANON | syscall.ISIG | syscall.IEXTEN
-	t.Cflag &^= syscall.CSIZE | syscall.PARENB | linuxCBAUD
+	t.Cflag &^= syscall.CSIZE | syscall.PARENB | syscall.CSTOPB | linuxCRTSCTS | linuxCBAUD
 	t.Cflag |= syscall.CS8 | syscall.CREAD | syscall.CLOCAL | speed
 	t.Cc[syscall.VMIN] = 1
 	t.Cc[syscall.VTIME] = 0
 	return ioctlTermios(fd, syscall.TCSETS, &t)
 }
 
-const linuxCBAUD = 0x0000100f
+const (
+	linuxCBAUD   = 0x0000100f
+	linuxCRTSCTS = 0x80000000
+)
 
 func linuxBaud(baud int) (uint32, bool) {
 	switch baud {

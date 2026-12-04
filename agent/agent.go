@@ -20,7 +20,10 @@ const (
 	deadAfter      = 7 * time.Second
 )
 
-var errStale = errors.New("agent: router connection stale")
+var (
+	errStale   = errors.New("agent: router connection stale")
+	errStopped = errors.New("agent: stopped")
+)
 
 // Agent connects a local MAVLink link to one configured router.
 type Agent struct {
@@ -28,7 +31,10 @@ type Agent struct {
 	tlsCfg *tls.Config
 	extra  mavframe.CRCExtra
 
+	linkMu     sync.Mutex
 	link       io.ReadWriteCloser
+	ownsLink   bool
+	lastFrame  atomic.Int64
 	serialOpen func(string, int) (io.ReadWriteCloser, error)
 	sleep      func(time.Duration)
 	unit       func() float64
@@ -107,15 +113,18 @@ func (a *Agent) Start() error {
 			return err
 		}
 		a.link = l
+		a.ownsLink = true
 	}
+	a.markFrame()
 	go a.localLoop()
+	go a.silenceLoop()
 	go a.connectLoop()
 	return nil
 }
 
 // LocalAddr is the bound local link address, if the link exposes one.
 func (a *Agent) LocalAddr() net.Addr {
-	if l, ok := a.link.(interface{ LocalAddr() net.Addr }); ok {
+	if l, ok := a.currentLink().(interface{ LocalAddr() net.Addr }); ok {
 		return l.LocalAddr()
 	}
 	return nil
@@ -127,10 +136,7 @@ func (a *Agent) Close() error {
 	if sess := a.currentSession(); sess != nil {
 		_ = sess.conn.Close()
 	}
-	if a.link != nil {
-		return a.link.Close()
-	}
-	return nil
+	return a.closeLink()
 }
 
 func (a *Agent) currentSession() *session {
@@ -145,17 +151,6 @@ func (a *Agent) stopped() bool {
 		return true
 	default:
 		return false
-	}
-}
-
-func (a *Agent) localLoop() {
-	rd := mavframe.NewReader(a.link, a.extra)
-	for {
-		frame, err := rd.ReadFrame()
-		if err != nil {
-			return
-		}
-		a.sendOrDrop(frame)
 	}
 }
 
@@ -213,15 +208,18 @@ func (a *Agent) sleepBackoff(d time.Duration) {
 func (a *Agent) runSession() bool {
 	conn, err := tls.Dial("tcp", a.cfg.Router, a.tlsCfg)
 	if err != nil {
+		a.log.event("event", "connect_failed", "router", a.cfg.Router, "err", quoteErr(err))
 		return false
 	}
 	defer conn.Close()
 
 	hello, err := tunnel.Encode(tunnel.Hello{Role: tunnel.RoleDMLink, ID: a.cfg.ID})
 	if err != nil {
+		a.log.event("event", "connect_failed", "router", a.cfg.Router, "err", quoteErr(err))
 		return false
 	}
 	if err := writeFull(conn, hello); err != nil {
+		a.log.event("event", "connect_failed", "router", a.cfg.Router, "err", quoteErr(err))
 		return false
 	}
 	a.log.event("event", "connected", "id", a.cfg.ID)
@@ -230,13 +228,14 @@ func (a *Agent) runSession() bool {
 	a.mu.Lock()
 	a.sess = sess
 	a.mu.Unlock()
+	var cause error
 	defer func() {
 		a.mu.Lock()
 		if a.sess == sess {
 			a.sess = nil
 		}
 		a.mu.Unlock()
-		a.log.event("event", "disconnected", "id", a.cfg.ID)
+		a.log.event("event", "disconnected", "id", a.cfg.ID, "reason", quoteErr(cause))
 	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -248,8 +247,9 @@ func (a *Agent) runSession() bool {
 	go func() { errc <- a.watchDead(ctx, sess) }()
 
 	select {
-	case <-errc:
+	case cause = <-errc:
 	case <-a.stop:
+		cause = errStopped
 	}
 	cancel()
 	_ = conn.Close()
@@ -266,9 +266,8 @@ func (a *Agent) readRouter(sess *session) error {
 		switch m := msg.(type) {
 		case tunnel.Data:
 			sess.touch()
-			if _, err := a.link.Write(m.Payload); err != nil {
+			if err := a.writeLocal(m.Payload); err != nil {
 				a.addDrop()
-				return err
 			}
 		case tunnel.Health:
 			sess.touch()
