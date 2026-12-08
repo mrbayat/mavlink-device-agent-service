@@ -3,3 +3,4 @@ dist/
 !/certs/.gitkeep
 /configs/local-agent.yaml
 
+__pycache__/
