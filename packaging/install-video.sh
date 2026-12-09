@@ -12,6 +12,15 @@ LATENCY_MS=400
 FORCE=0
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Same SupplementaryGroups as the unit we install (ARCHITECTURE / packaging unit).
+VIDEO_SUPPLEMENTARY_GROUPS="dialout video"
+VIDEO_RUNTIME_DIR_NAME="mavlink-device-agent-video"
+VIDEO_CHECK_RUNTIME_DIR_NAME="mavlink-device-agent-video-check"
+
+UNIT_USER=""
+UNIT_GROUP=""
+UNIT_SUPPLEMENTARY_GROUPS="${VIDEO_SUPPLEMENTARY_GROUPS}"
+
 log() { printf '%s\n' "$*" >&2; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -117,8 +126,29 @@ read_unit_key() {
   return 1
 }
 
+read_video_unit_key() {
+  local key="$1"
+  local val=""
+  local f
+  for f in \
+    "${UNIT_DST}" \
+    "${ROOT}/etc/systemd/system/mavlink-device-agent-video.service" \
+    "${SCRIPT_DIR}/mavlink-device-agent-video.service"
+  do
+    if [[ -f "${f}" ]]; then
+      val="$(awk -F= -v k="${key}" '$1==k{print $2; exit}' "${f}")"
+      val="$(printf '%s' "${val}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      if [[ -n "${val}" ]]; then
+        printf '%s\n' "${val}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
 resolve_unit_identity() {
-  local user="" group=""
+  local user="" group="" supp=""
   if ! user="$(read_unit_key User)"; then
     die "cannot resolve User= for mavlink-device-agent (is the DM Link Connection Package installed?)"
   fi
@@ -130,6 +160,70 @@ resolve_unit_identity() {
   fi
   UNIT_USER="${user}"
   UNIT_GROUP="${group}"
+  # Prefer SupplementaryGroups from the video unit we install / already wrote.
+  if supp="$(read_video_unit_key SupplementaryGroups)"; then
+    UNIT_SUPPLEMENTARY_GROUPS="${supp}"
+  else
+    UNIT_SUPPLEMENTARY_GROUPS="${VIDEO_SUPPLEMENTARY_GROUPS}"
+  fi
+}
+
+# Run a command with the same User/Group/SupplementaryGroups/RuntimeDirectory
+# the video unit uses. Prefer systemd-run; fall back to setpriv (fake-root / no systemd).
+run_as_unit_identity() {
+  local runtime_name="$1"
+  shift
+  if [[ -n "${ROOT}" ]]; then
+    # Fake-root: no user switch; caller decides what to skip.
+    "$@"
+    return $?
+  fi
+  if command -v systemd-run >/dev/null 2>&1; then
+    log "running as unit identity via systemd-run (User=${UNIT_USER} Group=${UNIT_GROUP} SupplementaryGroups=${UNIT_SUPPLEMENTARY_GROUPS} RuntimeDirectory=${runtime_name}): $*"
+    systemd-run --quiet --wait --pipe --collect \
+      -p "User=${UNIT_USER}" \
+      -p "Group=${UNIT_GROUP}" \
+      -p "SupplementaryGroups=${UNIT_SUPPLEMENTARY_GROUPS}" \
+      -p "RuntimeDirectory=${runtime_name}" \
+      -p "RuntimeDirectoryMode=0700" \
+      -- "$@"
+    return $?
+  fi
+  if command -v setpriv >/dev/null 2>&1; then
+    local runtime_path="/run/${runtime_name}"
+    mkdir -p "${runtime_path}"
+    chown "${UNIT_USER}:${UNIT_GROUP}" "${runtime_path}"
+    chmod 0700 "${runtime_path}"
+    # setpriv --groups wants a comma-separated list.
+    local groups_csv
+    groups_csv="$(printf '%s' "${UNIT_SUPPLEMENTARY_GROUPS}" | tr -s '[:space:]' ',' | sed 's/^,//;s/,$//')"
+    log "running as unit identity via setpriv (uid=${UNIT_USER} gid=${UNIT_GROUP} groups=${groups_csv} RUNTIME_DIRECTORY=${runtime_path}): $*"
+    # --groups replaces the supplementary set (mutually exclusive with --clear-groups).
+    setpriv --reuid="${UNIT_USER}" --regid="${UNIT_GROUP}" \
+      --groups="${groups_csv}" \
+      -- env "RUNTIME_DIRECTORY=${runtime_path}" "$@"
+    return $?
+  fi
+  die "neither systemd-run nor setpriv available to run as unit identity"
+}
+
+unit_identity_can_read() {
+  local path="$1"
+  run_as_unit_identity "${VIDEO_CHECK_RUNTIME_DIR_NAME}" test -r "${path}"
+}
+
+# Creates a temp dir + video.yaml readable by the unit identity.
+# Sets CHECK_TMP_DIR and CHECK_TMP_CFG in the caller (must not run in $()).
+make_unit_readable_temp_config() {
+  local dir cfg
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/video-check.XXXXXX")"
+  chmod 0755 "${dir}"
+  cfg="${dir}/video.yaml"
+  generate_video_yaml_to "${cfg}"
+  chown "root:${UNIT_GROUP}" "${cfg}"
+  chmod 0640 "${cfg}"
+  CHECK_TMP_DIR="${dir}"
+  CHECK_TMP_CFG="${cfg}"
 }
 
 apt_pkgs=(
@@ -228,11 +322,10 @@ write_video_yaml() {
   # root:unit-group so the service user can read (unit runs as UNIT_USER).
   if [[ -z "${ROOT}" ]]; then
     chown "root:${UNIT_GROUP}" "${VIDEO_YAML}"
-    if ! sudo -u "${UNIT_USER}" test -r "${VIDEO_YAML}"; then
-      die "${UNIT_USER} cannot read ${VIDEO_YAML} (owner/mode)"
+    if ! unit_identity_can_read "${VIDEO_YAML}"; then
+      die "unit identity cannot read ${VIDEO_YAML} (owner/mode)"
     fi
   else
-    # Fake-root: record intended ownership for tests (chown may be a no-op).
     chown "root:${UNIT_GROUP}" "${VIDEO_YAML}" 2>/dev/null || true
     printf '%s\n' "root:${UNIT_GROUP}" > "${VIDEO_YAML}.owner"
     log "intended owner root:${UNIT_GROUP} mode 0640"
@@ -244,7 +337,7 @@ write_unit() {
   mkdir -p "$(dirname "${UNIT_DST}")"
   cat > "${UNIT_DST}" <<EOF
 [Unit]
-Description=MAVLink device agent video (SRT publish) — staging
+Description=MAVLink device agent video (SRT publish) - staging
 After=network-online.target
 Wants=network-online.target
 
@@ -252,15 +345,15 @@ Wants=network-online.target
 Type=simple
 User=${UNIT_USER}
 Group=${UNIT_GROUP}
-SupplementaryGroups=dialout video
+SupplementaryGroups=${UNIT_SUPPLEMENTARY_GROUPS}
 ExecStart=/usr/local/bin/mavlink-device-agent-video video --config /etc/mavlink-device-agent/video.yaml
 Restart=always
 RestartSec=2
 StandardOutput=journal
 StandardError=journal
-RuntimeDirectory=mavlink-device-agent-video
+RuntimeDirectory=${VIDEO_RUNTIME_DIR_NAME}
 RuntimeDirectoryMode=0700
-# Conservative MAVLink protection (ARCHITECTURE §5.2). Measured video use is
+# Conservative MAVLink protection (ARCHITECTURE 5.2). Measured video use is
 # ~13% of one core and ~50 MB total, so these limits must not affect normal streaming.
 Nice=10
 CPUQuota=150%
@@ -303,8 +396,9 @@ run_video_check_as_user() {
   if [[ ! -x "${bin}" ]]; then
     die "binary not executable: ${bin}"
   fi
-  log "running: sudo -u ${UNIT_USER} ${bin} video --check --config ${cfg}"
-  if ! sudo -u "${UNIT_USER}" "${bin}" video --check --config "${cfg}"; then
+  if ! run_as_unit_identity "${VIDEO_CHECK_RUNTIME_DIR_NAME}" \
+    "${bin}" video --check --config "${cfg}"
+  then
     die "video --check failed (want token HTTP 200)"
   fi
 }
@@ -358,7 +452,7 @@ do_check() {
   log "check mode (no install changes)"
   require_mavlink_agent
   resolve_unit_identity
-  log "unit user=${UNIT_USER} group=${UNIT_GROUP}"
+  log "unit user=${UNIT_USER} group=${UNIT_GROUP} supplementary_groups=${UNIT_SUPPLEMENTARY_GROUPS}"
 
   if [[ -z "${ROOT}" ]]; then
     if systemctl cat mavlink-device-agent >/dev/null 2>&1; then
@@ -390,16 +484,16 @@ do_check() {
   if [[ -z "${ROOT}" ]]; then
     local f
     for f in "${ca}" "${cert}" "${key}"; do
-      if ! sudo -u "${UNIT_USER}" test -r "${f}"; then
-        die "${UNIT_USER} cannot read ${f}"
+      if ! unit_identity_can_read "${f}"; then
+        die "unit identity cannot read ${f}"
       fi
-      log "readable by ${UNIT_USER}: ${f}"
+      log "readable by unit identity: ${f}"
     done
     if [[ -e "${CAMERA_DEV}" ]]; then
-      if sudo -u "${UNIT_USER}" test -r "${CAMERA_DEV}"; then
-        log "camera readable: ${CAMERA_DEV}"
+      if unit_identity_can_read "${CAMERA_DEV}"; then
+        log "camera readable by unit identity: ${CAMERA_DEV}"
       else
-        log "WARNING: ${UNIT_USER} cannot read ${CAMERA_DEV}"
+        log "WARNING: unit identity cannot read ${CAMERA_DEV}"
       fi
     else
       log "WARNING: ${CAMERA_DEV} not present"
@@ -412,11 +506,20 @@ do_check() {
     log "skip apt (root=${ROOT:-/})"
   fi
 
-  local tmp
-  tmp="$(mktemp "${TMPDIR:-/tmp}/video-check.XXXXXX.yaml")"
-  # shellcheck disable=SC2064
-  trap "rm -f '${tmp}'" RETURN
-  generate_video_yaml_to "${tmp}"
+  local tmp=""
+  CHECK_TMP_DIR=""
+  CHECK_TMP_CFG=""
+  if [[ -z "${ROOT}" ]]; then
+    make_unit_readable_temp_config
+    tmp="${CHECK_TMP_CFG}"
+    # shellcheck disable=SC2064
+    trap "rm -rf '${CHECK_TMP_DIR}'" RETURN
+  else
+    tmp="$(mktemp "${TMPDIR:-/tmp}/video-check.XXXXXX.yaml")"
+    # shellcheck disable=SC2064
+    trap "rm -f '${tmp}'" RETURN
+    generate_video_yaml_to "${tmp}"
+  fi
   log "---- generated video.yaml ----"
   cat "${tmp}" >&2
 
