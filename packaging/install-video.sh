@@ -399,6 +399,7 @@ unit_is_active() {
   systemctl is-active --quiet mavlink-device-agent-video.service 2>/dev/null
 }
 
+# Packaged video binary only. Never the installed copy and never the MAVLink agent.
 find_source_binary() {
   if [[ -x "${SCRIPT_DIR}/mavlink-device-agent-video" ]]; then
     printf '%s\n' "${SCRIPT_DIR}/mavlink-device-agent-video"
@@ -408,15 +409,12 @@ find_source_binary() {
     printf '%s\n' "${SCRIPT_DIR}/../dist/mavlink-device-agent-video"
     return 0
   fi
-  if [[ -z "${ROOT}" && -x /usr/bin/mavlink-device-agent ]]; then
-    printf '%s\n' /usr/bin/mavlink-device-agent
-    return 0
-  fi
-  if [[ -n "${ROOT}" && -x "${ROOT}/usr/bin/mavlink-device-agent" ]]; then
-    printf '%s\n' "${ROOT}/usr/bin/mavlink-device-agent"
-    return 0
-  fi
-  die "no video binary found next to script or /usr/bin/mavlink-device-agent"
+  die "video binary missing (expected ${SCRIPT_DIR}/mavlink-device-agent-video)"
+}
+
+unit_identity_can_exec() {
+  local path="$1"
+  run_as_unit_identity "${VIDEO_CHECK_RUNTIME_DIR_NAME}" test -x "${path}"
 }
 
 run_video_check_as_user() {
@@ -556,18 +554,22 @@ do_check() {
   log "---- generated video.yaml ----"
   cat "${tmp}" >&2
 
-  local bin=""
-  if [[ -x "${BIN_DST}" ]]; then
-    bin="${BIN_DST}"
-  elif [[ -z "${ROOT}" && -x /usr/bin/mavlink-device-agent ]]; then
-    bin=/usr/bin/mavlink-device-agent
-  elif [[ -x "${SCRIPT_DIR}/mavlink-device-agent-video" ]]; then
-    bin="${SCRIPT_DIR}/mavlink-device-agent-video"
-  fi
-  if [[ -n "${bin}" && -z "${ROOT}" ]]; then
+  # Always the packaged video binary (the one install would copy), never
+  # /usr/local/bin and never /usr/bin/mavlink-device-agent.
+  local src bin
+  src="$(find_source_binary)"
+  bin="${src}"
+  if [[ -z "${ROOT}" ]]; then
+    if ! unit_identity_can_exec "${src}"; then
+      [[ -n "${CHECK_TMP_DIR}" ]] || die "no temp dir for a unit-readable video binary copy"
+      cp -a "${src}" "${CHECK_TMP_DIR}/mavlink-device-agent-video"
+      chmod 0755 "${CHECK_TMP_DIR}/mavlink-device-agent-video"
+      bin="${CHECK_TMP_DIR}/mavlink-device-agent-video"
+      log "package directory not executable by unit identity; copied binary to ${bin}"
+    fi
     run_video_check_as_user "${bin}" "${tmp}"
   else
-    log "skip video --check (no binary or fake-root)"
+    log "skip video --check (fake-root); packaged binary ${src}"
   fi
   log "CHECK OK"
 }
@@ -596,7 +598,10 @@ do_install() {
     return 0
   fi
   systemctl daemon-reload
-  # If check fails here, the previous running process (if any) is untouched.
+  # Post-install check runs exactly the path just installed. No other fallback.
+  if [[ ! -x "${BIN_DST}" ]]; then
+    die "installed video binary missing (expected ${BIN_DST})"
+  fi
   run_video_check_as_user "${BIN_DST}" "${VIDEO_YAML}"
   if [[ "${was_active}" -eq 1 ]]; then
     log "restarting mavlink-device-agent-video (was already active)"

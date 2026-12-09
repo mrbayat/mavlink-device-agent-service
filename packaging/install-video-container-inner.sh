@@ -151,10 +151,10 @@ EOF
 
 mkdir -p /opt/video-pack
 build_stub_elf v1 /opt/video-pack/mavlink-device-agent-video
-cp -a /opt/video-pack/mavlink-device-agent-video /usr/local/bin/mavlink-device-agent-video
 cp /src/packaging/install-video.sh /opt/video-pack/
 cp /src/packaging/mavlink-device-agent-video.service /opt/video-pack/
 chmod 0755 /opt/video-pack/install-video.sh /opt/video-pack/mavlink-device-agent-video
+# Do not install /usr/local/bin yet: the clean-device case must see no video binary.
 
 # --- stubs: systemctl / journalctl / apt (avoid real package pulls) ---
 cat > /stubs/bin/dpkg <<'EOF'
@@ -319,6 +319,37 @@ if ! setpriv --reuid=mavlink-agent --regid=mavlink-agent --groups=dialout,video 
   fail "camera should be readable with supplementary group video"
 fi
 pass "camera permissions match SupplementaryGroups model"
+
+# --- clean device: no video binary installed; package under root-only 0700 ---
+# MAVLink agent has no video subcommand. --check must not call it.
+rm -f /usr/local/bin/mavlink-device-agent-video /tmp/mavlink-agent-invoked
+cat > /usr/bin/mavlink-device-agent <<'EOF'
+#!/bin/sh
+echo "MAVLINK AGENT INVOKED: $*" >> /tmp/mavlink-agent-invoked
+echo "open configs/local-agent.yaml: no such file or directory" >&2
+exit 1
+EOF
+chmod 0755 /usr/bin/mavlink-device-agent
+rm -rf /root/video-pack
+mkdir -p /root/video-pack
+cp /opt/video-pack/mavlink-device-agent-video /opt/video-pack/install-video.sh \
+  /opt/video-pack/mavlink-device-agent-video.service /root/video-pack/
+chmod 0700 /root /root/video-pack
+chmod 0755 /root/video-pack/install-video.sh /root/video-pack/mavlink-device-agent-video
+set +e
+out="$(/root/video-pack/install-video.sh --check 2>&1)"
+rc=$?
+set -e
+printf '%s\n' "$out" >&2
+[[ "${rc}" -eq 0 ]] || fail "clean-device --check exit ${rc}"
+echo "${out}" | grep -q "CHECK OK" || fail "clean-device missing CHECK OK"
+echo "${out}" | grep -q "package directory not executable by unit identity" \
+  || fail "expected copy out of root-only package dir"
+echo "${out}" | grep -q '/tmp/video-check.' || fail "expected temp-dir binary path in log"
+echo "${out}" | grep -q '/usr/bin/mavlink-device-agent video' && fail "ran the MAVLink agent"
+[[ ! -f /tmp/mavlink-agent-invoked ]] || fail "MAVLink agent stub was invoked: $(cat /tmp/mavlink-agent-invoked)"
+echo "${out}" | grep -q "stub: video --check OK" || fail "packaged video stub did not run"
+pass "clean-device --check uses packaged binary from a unit-readable copy"
 
 # --- --check must pass; no false camera WARNING ---
 set +e
