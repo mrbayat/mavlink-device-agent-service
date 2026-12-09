@@ -2,8 +2,8 @@ package video
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"

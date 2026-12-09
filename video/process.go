@@ -8,6 +8,7 @@ import (
 	"io"
 	"os/exec"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -131,11 +132,33 @@ func (r *RunnerProc) StopBounded() error {
 	}
 }
 
-func drainStderrEvents(r io.Reader, onEvent func(RunnerEvent), onBad func(string, error)) {
+const stderrRateLimit = 30 * time.Second
+
+func drainStderrEvents(r io.Reader, onEvent func(RunnerEvent), onPlain func(string), onBad func(string, error)) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var (
+		lastPlain   string
+		lastPlainAt time.Time
+	)
 	for sc.Scan() {
 		line := sc.Text()
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "{") {
+			if onPlain != nil {
+				now := time.Now()
+				if trimmed == lastPlain && now.Sub(lastPlainAt) < stderrRateLimit {
+					continue
+				}
+				lastPlain = trimmed
+				lastPlainAt = now
+				onPlain(line)
+			}
+			continue
+		}
 		ev, err := ParseRunnerEvent(line)
 		if err != nil {
 			if onBad != nil {

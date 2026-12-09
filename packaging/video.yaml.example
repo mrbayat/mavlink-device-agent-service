@@ -14,8 +14,10 @@ video:
     address: "192.168.1.10:8890"
     streamid: "publish:dm/pi01/cam0"
     latency_ms: 120
+    peer_idle_timeout: 5s
     passphrase: ""
     queue_ms: 500          # send-queue depth ≈ 0.5 s at bitrate_bps (min 64 chunks)
   runtime_dir: ""
   stall_timeout: 3s
+  startup_timeout: 10s
   status_interval: 10s

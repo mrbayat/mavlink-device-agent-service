@@ -65,7 +65,7 @@ func NewSupervisor(cfg *File, scriptPath string, stderr io.Writer) *Supervisor {
 	s.deviceExists = DeviceExists
 	s.startRunner = startRunner
 	s.newSRT = func() srtDialer {
-		return newSRTClient(cfg.SRTAddress, cfg.StreamID, cfg.Passphrase, cfg.Latency, s.log)
+		return newSRTClient(cfg.SRTAddress, cfg.StreamID, cfg.Passphrase, cfg.Latency, cfg.PeerIdleTimeout, s.log)
 	}
 	return s
 }
@@ -117,9 +117,6 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		s.requestForceIDR("srt_connect")
 	})
 
-	statusTick := time.NewTicker(s.cfg.StatusInterval)
-	defer statusTick.Stop()
-
 	var (
 		lastByte atomic.Int64 // unix nano
 		stableAt time.Time
@@ -128,47 +125,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	)
 	lastByte.Store(time.Now().UnixNano())
 
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-statusTick.C:
-				cam, _ := s.camera.Load().(string)
-				rtt, retrans, loss, byteBuf, sendRate, sok := srtClient.SnapshotStats()
-				dropped := queue.SwapDropped()
-				sent := appBytes.Swap(0)
-				_ = srtClient.SwapBytesSent()
-				secs := s.cfg.StatusInterval.Seconds()
-				if secs < 1 {
-					secs = 1
-				}
-				pid := 0
-				if r := s.getRunner(); r != nil {
-					pid = r.PID()
-				}
-				s.log.event(
-					"event", "status",
-					"service", "video",
-					"state", string(s.State()),
-					"runner_pid", strconv.Itoa(pid),
-					"restarts", strconv.FormatUint(s.restarts.Load(), 10),
-					"camera", cam,
-					"fps", fmt.Sprintf("%.2f", float64(s.fpsMilli.Load())/1000),
-					"app_Bps", strconv.FormatUint(uint64(float64(sent)/secs), 10),
-					"dropped_bytes", strconv.FormatUint(dropped, 10),
-					"srt_connected", strconv.FormatBool(srtClient.Connected()),
-					"srt_rtt_ms", fmt.Sprintf("%.2f", rtt),
-					"srt_interval_retrans", strconv.FormatUint(retrans, 10),
-					"srt_interval_loss", strconv.FormatUint(loss, 10),
-					"srt_send_buf", strconv.FormatUint(byteBuf, 10),
-					"srt_interval_mbps", fmt.Sprintf("%.3f", sendRate),
-					"srt_reconnects", strconv.FormatUint(srtClient.Reconnects(), 10),
-					"stats_ok", strconv.FormatBool(sok),
-				)
-			}
-		}
-	}()
+	go s.statusLoop(ctx, srtClient, queue, &appBytes)
 
 	for {
 		if ctx.Err() != nil {
@@ -210,8 +167,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			continue
 		}
 		s.setRunner(r)
-		s.restarts.Add(1)
-		lastByte.Store(time.Now().UnixNano())
+		startedAt := time.Now()
+		lastByte.Store(startedAt.UnixNano())
+		var gotBytes atomic.Bool
 		stableAt = time.Time{}
 		s.setState(StateStreaming)
 		s.log.event("event", "runner_started", "pid", strconv.Itoa(r.PID()), "camera", cam)
@@ -231,6 +189,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				default:
 					s.log.event("event", "runner_"+ev.Event)
 				}
+			}, func(line string) {
+				s.log.event("event", "runner_stderr", "line", truncate(line, 120))
 			}, func(line string, err error) {
 				s.log.event("event", "runner_bad_stderr", "line", truncate(line, 120), "err", err.Error())
 			})
@@ -246,6 +206,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			for {
 				n, err := rp.Stdout.Read(buf)
 				if n > 0 {
+					gotBytes.Store(true)
 					lastByte.Store(time.Now().UnixNano())
 					appBytes.Add(uint64(n))
 					chunks, dropped := chunker.Feed(buf[:n])
@@ -286,9 +247,16 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				<-exitCh
 				break loop
 			case <-stall.C:
-				if time.Since(time.Unix(0, lastByte.Load())) > s.cfg.StallTimeout {
+				idle := time.Since(time.Unix(0, lastByte.Load()))
+				limit := s.cfg.StartupTimeout
+				reason := "startup_timeout"
+				if gotBytes.Load() {
+					limit = s.cfg.StallTimeout
+					reason = "stall"
+				}
+				if idle > limit {
 					stall.Stop()
-					restartReason = "stall"
+					restartReason = reason
 					r.SignalStop()
 					<-exitCh
 					break loop
@@ -309,6 +277,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 		<-stderrDone
 		s.setRunner(nil)
+		s.restarts.Add(1)
 		s.log.event("event", "runner_restart", "reason", restartReason)
 		s.setState(StateBackoff)
 		if !sleepCtx(ctx, backoffDelay(attempt, randUnit())) {
@@ -316,6 +285,68 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 		attempt++
 	}
+}
+
+// statusLoop emits one status line every StatusInterval using only cached SRT stats
+// (SnapshotStats never blocks on network I/O). Wall-clock scheduling avoids catch-up doubles.
+func (s *Supervisor) statusLoop(ctx context.Context, srtClient srtDialer, queue *DropOldestQueue, appBytes *atomic.Uint64) {
+	interval := s.cfg.StatusInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	next := time.Now().Add(interval)
+	timer := time.NewTimer(time.Until(next))
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			s.emitStatus(srtClient, queue, appBytes, interval)
+			now := time.Now()
+			next = next.Add(interval)
+			if !next.After(now) {
+				next = now.Add(interval)
+			}
+			timer.Reset(time.Until(next))
+		}
+	}
+}
+
+func (s *Supervisor) emitStatus(srtClient srtDialer, queue *DropOldestQueue, appBytes *atomic.Uint64, interval time.Duration) {
+	cam, _ := s.camera.Load().(string)
+	rtt, retrans, loss, byteBuf, sendRate, sok := srtClient.SnapshotStats()
+	dropped := queue.SwapDropped()
+	sent := appBytes.Swap(0)
+	_ = srtClient.SwapBytesSent()
+	secs := interval.Seconds()
+	if secs < 1 {
+		secs = 1
+	}
+	pid := 0
+	if r := s.getRunner(); r != nil {
+		pid = r.PID()
+	}
+	s.log.event(
+		"event", "status",
+		"service", "video",
+		"state", string(s.State()),
+		"runner_pid", strconv.Itoa(pid),
+		"restarts", strconv.FormatUint(s.restarts.Load(), 10),
+		"camera", cam,
+		"fps", fmt.Sprintf("%.2f", float64(s.fpsMilli.Load())/1000),
+		"app_Bps", strconv.FormatUint(uint64(float64(sent)/secs), 10),
+		"dropped_bytes", strconv.FormatUint(dropped, 10),
+		"srt_connected", strconv.FormatBool(srtClient.Connected()),
+		"srt_rtt_ms", fmt.Sprintf("%.2f", rtt),
+		"srt_interval_retrans", strconv.FormatUint(retrans, 10),
+		"srt_interval_loss", strconv.FormatUint(loss, 10),
+		"srt_send_buf", strconv.FormatUint(byteBuf, 10),
+		"srt_interval_mbps", fmt.Sprintf("%.3f", sendRate),
+		"srt_reconnects", strconv.FormatUint(srtClient.Reconnects(), 10),
+		"stats_ok", strconv.FormatBool(sok),
+	)
 }
 
 func (s *Supervisor) stopCurrent() {

@@ -23,15 +23,16 @@ type rawFile struct {
 }
 
 type rawVideo struct {
-	Enabled        *bool         `yaml:"enabled"`
-	Camera         rawCamera     `yaml:"camera"`
-	Encoder        rawEncoder    `yaml:"encoder"`
-	SRT            rawSRT        `yaml:"srt"`
-	RuntimeDir     string        `yaml:"runtime_dir"`
-	StallTimeout   string        `yaml:"stall_timeout"`
-	StatusInterval string        `yaml:"status_interval"`
-	Python         string        `yaml:"python"`
-	IDRMethod      string        `yaml:"idr_method"`
+	Enabled        *bool      `yaml:"enabled"`
+	Camera         rawCamera  `yaml:"camera"`
+	Encoder        rawEncoder `yaml:"encoder"`
+	SRT            rawSRT     `yaml:"srt"`
+	RuntimeDir     string     `yaml:"runtime_dir"`
+	StallTimeout   string     `yaml:"stall_timeout"`
+	StartupTimeout string     `yaml:"startup_timeout"`
+	StatusInterval string     `yaml:"status_interval"`
+	Python         string     `yaml:"python"`
+	IDRMethod      string     `yaml:"idr_method"`
 }
 
 type rawCamera struct {
@@ -47,33 +48,36 @@ type rawEncoder struct {
 }
 
 type rawSRT struct {
-	Address    string `yaml:"address"`
-	StreamID   string `yaml:"streamid"`
-	LatencyMS  int    `yaml:"latency_ms"`
-	Passphrase string `yaml:"passphrase"`
-	QueueMS    int    `yaml:"queue_ms"`
+	Address         string `yaml:"address"`
+	StreamID        string `yaml:"streamid"`
+	LatencyMS       int    `yaml:"latency_ms"`
+	PeerIdleTimeout string `yaml:"peer_idle_timeout"`
+	Passphrase      string `yaml:"passphrase"`
+	QueueMS         int    `yaml:"queue_ms"`
 }
 
 // File is a validated video configuration (separate YAML file).
 type File struct {
-	Path           string
-	Enabled        bool
-	CameraDevice   string // "auto" or /dev/videoN
-	Width          int
-	Height         int
-	FPS            int
-	BitrateBPS     int
-	GOP            int
-	SRTAddress     string
-	StreamID       string
-	Latency        time.Duration
-	Passphrase     string
-	QueueMS        int // send-queue depth target; default 500
-	RuntimeDir     string
-	StallTimeout   time.Duration
-	StatusInterval time.Duration
-	Python         string
-	IDRMethod      string
+	Path            string
+	Enabled         bool
+	CameraDevice    string // "auto" or /dev/videoN
+	Width           int
+	Height          int
+	FPS             int
+	BitrateBPS      int
+	GOP             int
+	SRTAddress      string
+	StreamID        string
+	Latency         time.Duration
+	PeerIdleTimeout time.Duration
+	Passphrase      string
+	QueueMS         int // send-queue depth target; default 500
+	RuntimeDir      string
+	StallTimeout    time.Duration
+	StartupTimeout  time.Duration
+	StatusInterval  time.Duration
+	Python          string
+	IDRMethod       string
 }
 
 // Load reads and validates a video YAML file (top-level `video:` key).
@@ -100,19 +104,21 @@ func parse(raw []byte) (*File, error) {
 
 func validate(in rawVideo) (*File, error) {
 	f := &File{
-		Enabled:        true,
-		CameraDevice:   "auto",
-		Width:          1280,
-		Height:         720,
-		FPS:            30,
-		BitrateBPS:     2500000,
-		GOP:            20,
-		Latency:        120 * time.Millisecond,
-		QueueMS:        500,
-		StallTimeout:   3 * time.Second,
-		StatusInterval: 10 * time.Second,
-		Python:         "python3",
-		IDRMethod:      "control",
+		Enabled:         true,
+		CameraDevice:    "auto",
+		Width:           1280,
+		Height:          720,
+		FPS:             30,
+		BitrateBPS:      2500000,
+		GOP:             20,
+		Latency:         120 * time.Millisecond,
+		PeerIdleTimeout: 5 * time.Second,
+		QueueMS:         500,
+		StallTimeout:    3 * time.Second,
+		StartupTimeout:  10 * time.Second,
+		StatusInterval:  10 * time.Second,
+		Python:          "python3",
+		IDRMethod:       "control",
 	}
 	if in.Enabled != nil {
 		f.Enabled = *in.Enabled
@@ -141,6 +147,13 @@ func validate(in rawVideo) (*File, error) {
 	if in.SRT.LatencyMS > 0 {
 		f.Latency = time.Duration(in.SRT.LatencyMS) * time.Millisecond
 	}
+	if in.SRT.PeerIdleTimeout != "" {
+		d, err := time.ParseDuration(in.SRT.PeerIdleTimeout)
+		if err != nil || d < time.Second {
+			return nil, fmt.Errorf("%w: srt.peer_idle_timeout must be >= 1s", ErrInvalidConfig)
+		}
+		f.PeerIdleTimeout = d
+	}
 	if in.SRT.QueueMS > 0 {
 		f.QueueMS = in.SRT.QueueMS
 	}
@@ -151,6 +164,13 @@ func validate(in rawVideo) (*File, error) {
 			return nil, fmt.Errorf("%w: stall_timeout", ErrInvalidConfig)
 		}
 		f.StallTimeout = d
+	}
+	if in.StartupTimeout != "" {
+		d, err := time.ParseDuration(in.StartupTimeout)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("%w: startup_timeout", ErrInvalidConfig)
+		}
+		f.StartupTimeout = d
 	}
 	if in.StatusInterval != "" {
 		d, err := time.ParseDuration(in.StatusInterval)

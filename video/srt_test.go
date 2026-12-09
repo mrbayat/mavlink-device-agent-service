@@ -62,7 +62,7 @@ func TestSRTReconnectFlushForceIDRFreshData(t *testing.T) {
 	acceptOnce(ln1, &firstPhase, &wg)
 
 	log := newLogger(io.Discard)
-	client := newSRTClient(addr, "publish:dm/test/cam0", "", 120*time.Millisecond, log)
+	client := newSRTClient(addr, "publish:dm/test/cam0", "", 120*time.Millisecond, 5*time.Second, log)
 	q := NewDropOldestQueue(64)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -4,3 +4,7 @@ dist/
 /configs/local-agent.yaml
 
 __pycache__/
+tools/video-spike/srt-push/srt-push
+tools/video-spike/srt-push/srt-push-linux-arm64
+tools/video-spike/srt-push/srt-push-linux-amd64
+

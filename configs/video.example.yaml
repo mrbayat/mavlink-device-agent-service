@@ -12,7 +12,9 @@ video:
     address: "127.0.0.1:8890"
     streamid: "publish:dm/pi01/cam0"
     latency_ms: 120
+    peer_idle_timeout: 5s
     passphrase: ""
     queue_ms: 500
   stall_timeout: 3s
+  startup_timeout: 10s
   status_interval: 10s

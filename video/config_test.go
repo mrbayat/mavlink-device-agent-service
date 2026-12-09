@@ -40,6 +40,9 @@ video:
 	if f.Latency != 120*time.Millisecond || f.StallTimeout != 3*time.Second {
 		t.Fatalf("timeouts %+v", f)
 	}
+	if f.PeerIdleTimeout != 5*time.Second || f.StartupTimeout != 10*time.Second {
+		t.Fatalf("peer/startup %+v", f)
+	}
 	if f.CameraDevice != "auto" || f.IDRMethod != "control" {
 		t.Fatalf("%+v", f)
 	}
@@ -66,6 +69,40 @@ func TestLoadRejectsBadAddress(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "video.yaml")
 	_ = os.WriteFile(path, []byte("video:\n  srt:\n    address: bad\n    streamid: publish:dm/a/cam0\n"), 0o644)
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestLoadPeerIdleTimeout(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video.yaml")
+	_ = os.WriteFile(path, []byte(`
+video:
+  srt:
+    address: "127.0.0.1:8890"
+    streamid: "publish:dm/pi01/cam0"
+    peer_idle_timeout: 8s
+`), 0o644)
+	f, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.PeerIdleTimeout != 8*time.Second {
+		t.Fatalf("got %v", f.PeerIdleTimeout)
+	}
+}
+
+func TestLoadRejectsShortPeerIdleTimeout(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video.yaml")
+	_ = os.WriteFile(path, []byte(`
+video:
+  srt:
+    address: "127.0.0.1:8890"
+    streamid: "publish:dm/pi01/cam0"
+    peer_idle_timeout: 500ms
+`), 0o644)
 	if _, err := Load(path); err == nil {
 		t.Fatal("expected error")
 	}

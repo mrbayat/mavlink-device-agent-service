@@ -10,13 +10,16 @@ import (
 	srt "github.com/datarhei/gosrt"
 )
 
+const statsPollInterval = 500 * time.Millisecond
+
 // SRTClient dials MediaMTX as caller and pumps TS chunks.
 type SRTClient struct {
-	addr       string
-	streamID   string
-	latency    time.Duration
-	passphrase string
-	log        *logger
+	addr            string
+	streamID        string
+	latency         time.Duration
+	peerIdleTimeout time.Duration
+	passphrase      string
+	log             *logger
 
 	mu        sync.Mutex
 	conn      srt.Conn
@@ -24,23 +27,26 @@ type SRTClient struct {
 	reconnect atomic.Uint64
 	bytesSent atomic.Uint64
 
-	statsMu sync.Mutex
-	stats   srt.Statistics // reused for true interval deltas
+	tracker statsTracker
 }
 
-func newSRTClient(addr, streamID, passphrase string, latency time.Duration, log *logger) *SRTClient {
+func newSRTClient(addr, streamID, passphrase string, latency, peerIdleTimeout time.Duration, log *logger) *SRTClient {
+	if peerIdleTimeout <= 0 {
+		peerIdleTimeout = 5 * time.Second
+	}
 	return &SRTClient{
-		addr:       addr,
-		streamID:   streamID,
-		latency:    latency,
-		passphrase: passphrase,
-		log:        log,
+		addr:            addr,
+		streamID:        streamID,
+		latency:         latency,
+		peerIdleTimeout: peerIdleTimeout,
+		passphrase:      passphrase,
+		log:             log,
 	}
 }
 
-func (c *SRTClient) Connected() bool { return c.connected.Load() }
-func (c *SRTClient) Reconnects() uint64 { return c.reconnect.Load() }
-func (c *SRTClient) BytesSent() uint64 { return c.bytesSent.Load() }
+func (c *SRTClient) Connected() bool       { return c.connected.Load() }
+func (c *SRTClient) Reconnects() uint64    { return c.reconnect.Load() }
+func (c *SRTClient) BytesSent() uint64     { return c.bytesSent.Load() }
 func (c *SRTClient) SwapBytesSent() uint64 { return c.bytesSent.Swap(0) }
 
 func (c *SRTClient) dialConfig() srt.Config {
@@ -49,6 +55,7 @@ func (c *SRTClient) dialConfig() srt.Config {
 	cfg.Latency = c.latency
 	cfg.ReceiverLatency = c.latency
 	cfg.PeerLatency = c.latency
+	cfg.PeerIdleTimeout = c.peerIdleTimeout
 	if c.passphrase != "" {
 		cfg.Passphrase = c.passphrase
 	}
@@ -72,6 +79,7 @@ func (c *SRTClient) Run(ctx context.Context, chunks <-chan []byte, onConnect fun
 			continue
 		}
 		attempt = 0
+		c.tracker.Reset()
 		c.mu.Lock()
 		c.conn = conn
 		c.mu.Unlock()
@@ -81,8 +89,12 @@ func (c *SRTClient) Run(ctx context.Context, chunks <-chan []byte, onConnect fun
 		if onConnect != nil {
 			onConnect()
 		}
+		connCtx, connCancel := context.WithCancel(ctx)
+		go c.pollStats(connCtx, conn)
 		err = c.pump(ctx, conn, chunks)
+		connCancel()
 		c.connected.Store(false)
+		c.tracker.Reset()
 		c.mu.Lock()
 		c.conn = nil
 		c.mu.Unlock()
@@ -121,22 +133,38 @@ func (c *SRTClient) pump(ctx context.Context, conn srt.Conn, chunks <-chan []byt
 	}
 }
 
-func (c *SRTClient) SnapshotStats() (rtt float64, retrans, loss, byteBuf uint64, sendRate float64, ok bool) {
-	c.mu.Lock()
-	conn := c.conn
-	c.mu.Unlock()
-	if conn == nil {
-		return 0, 0, 0, 0, 0, false
+func (c *SRTClient) pollStats(ctx context.Context, conn srt.Conn) {
+	c.pullStats(conn)
+	t := time.NewTicker(statsPollInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c.pullStats(conn)
+		}
 	}
-	c.statsMu.Lock()
-	defer c.statsMu.Unlock()
-	conn.Stats(&c.stats)
-	return c.stats.Instantaneous.MsRTT,
-		uint64(c.stats.Interval.PktRetrans),
-		uint64(c.stats.Interval.PktSendLoss),
-		uint64(c.stats.Instantaneous.ByteSendBuf),
-		c.stats.Interval.MbpsSendRate,
-		true
+}
+
+func (c *SRTClient) pullStats(conn srt.Conn) {
+	// Fresh Statistics each pull: we only use Accumulated + Instantaneous.
+	// Interval fields inside gosrt are ignored (they would underflow across reconnects).
+	var s srt.Statistics
+	conn.Stats(&s)
+	c.tracker.Observe(
+		s.Instantaneous.MsRTT,
+		uint64(s.Instantaneous.ByteSendBuf),
+		s.Accumulated.PktRetrans,
+		s.Accumulated.PktSendLoss,
+		s.Accumulated.ByteSent,
+		time.Now(),
+	)
+}
+
+// SnapshotStats returns cached interval deltas. Never calls into gosrt or blocks on I/O.
+func (c *SRTClient) SnapshotStats() (rtt float64, retrans, loss, byteBuf uint64, sendRate float64, ok bool) {
+	return c.tracker.Snapshot()
 }
 
 func (c *SRTClient) Close() {

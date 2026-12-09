@@ -10,8 +10,10 @@ import threading
 import time
 
 CMD_LOG = os.environ.get("FAKE_RUNNER_CMD_LOG", "")
-MODE = os.environ.get("FAKE_RUNNER_MODE", "stream")  # stream|stall|exit_soon
+MODE = os.environ.get("FAKE_RUNNER_MODE", "stream")  # stream|stall|exit_soon|slow_start
 DURATION = float(os.environ.get("FAKE_RUNNER_DURATION", "30"))
+STARTUP_DELAY = float(os.environ.get("FAKE_RUNNER_STARTUP_DELAY", "0"))
+PLAIN_STDERR = os.environ.get("FAKE_RUNNER_PLAIN_STDERR", "")
 
 
 def emit(event: str, **fields):
@@ -61,6 +63,10 @@ def stdin_loop():
 
 def main() -> int:
     emit("started", camera="/dev/fake", width=1280, height=720, fps=20, bitrate=2500000, gop=20, idr_method="control")
+    if PLAIN_STDERR:
+        for _ in range(3):
+            sys.stderr.write(PLAIN_STDERR + "\n")
+            sys.stderr.flush()
     t = threading.Thread(target=stdin_loop, daemon=True)
     t.start()
 
@@ -68,6 +74,9 @@ def main() -> int:
         time.sleep(0.2)
         emit("error", msg="synthetic crash")
         return 1
+
+    if MODE == "slow_start" and STARTUP_DELAY > 0:
+        time.sleep(STARTUP_DELAY)
 
     pkt = bytes([0x47] + [0] * 187)
     deadline = time.time() + DURATION
