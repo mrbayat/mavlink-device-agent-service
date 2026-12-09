@@ -6,7 +6,7 @@ fail() { printf 'CONTAINER TEST FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { printf 'CONTAINER TEST PASS: %s\n' "$*" >&2; }
 
 apt-get update -qq
-apt-get install -y -qq util-linux python3 ca-certificates >/dev/null
+apt-get install -y -qq util-linux python3 ca-certificates gcc >/dev/null
 
 # Groups and unit user matching a real Pi agent install.
 groupadd -f dialout
@@ -52,8 +52,10 @@ touch /dev/video0
 chown root:video /dev/video0
 chmod 0660 /dev/video0
 
-# Stub binary: fails unless the calling identity can read --config, certs, camera.
-cat > /usr/local/bin/mavlink-device-agent-video <<'PY'
+# Python helper for video --check (ELF wrapper execs this). Must be an ELF
+# on the install path so a running process triggers ETXTBSY on naive cp.
+mkdir -p /usr/local/lib
+cat > /usr/local/lib/mavlink-device-agent-video.py <<'PY'
 #!/usr/bin/env python3
 import os
 import sys
@@ -66,7 +68,6 @@ def main() -> None:
     if len(sys.argv) < 2 or sys.argv[1] != "video":
         die(f"unexpected argv: {sys.argv}")
     if "--check" not in sys.argv:
-        # Non-check path unused in this test.
         print("stub: video start ok")
         return
     cfg = None
@@ -77,10 +78,8 @@ def main() -> None:
         cfg = sys.argv[i + 1]
     if not cfg:
         die("no --config")
-    for path in (cfg,):
-        if not os.access(path, os.R_OK):
-            die(f"cannot read config {path}")
-    # Parse cert paths from the generated yaml (flat keys under auth:).
+    if not os.access(cfg, os.R_OK):
+        die(f"cannot read config {cfg}")
     ca = cert = key = None
     for line in open(cfg, encoding="utf-8"):
         line = line.split("#", 1)[0].rstrip()
@@ -102,7 +101,6 @@ def main() -> None:
     cam = "/dev/video0"
     if not os.access(cam, os.R_OK):
         die(f"cannot read camera {cam}")
-    # Prove RuntimeDirectory was provided when using systemd-run/setpriv path.
     rd = os.environ.get("RUNTIME_DIRECTORY", "")
     if rd and not os.path.isdir(rd):
         die(f"RUNTIME_DIRECTORY missing or not a dir: {rd!r}")
@@ -112,10 +110,48 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 PY
-chmod 0755 /usr/local/bin/mavlink-device-agent-video
-# Also next to the install script copy (find_source_binary prefers SCRIPT_DIR).
+chmod 0755 /usr/local/lib/mavlink-device-agent-video.py
+
+build_stub_elf() {
+  local marker="$1"
+  local out="$2"
+  local src
+  src="$(mktemp /tmp/stubXXXXXX.c)"
+  cat > "${src}" <<EOF
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+/* grep-friendly marker for install replace assertions */
+static const char STUB_MARKER[] = "STUB_MARKER = \\"${marker}\\"";
+int main(int argc, char **argv) {
+  if (argc >= 2 && strcmp(argv[1], "busy") == 0) {
+    printf("stub: busy %s pid=%d\\n", STUB_MARKER, (int)getpid());
+    fflush(stdout);
+    for (;;)
+      sleep(60);
+  }
+  {
+    char *nargv[64];
+    int i, j = 0;
+    nargv[j++] = "python3";
+    nargv[j++] = "/usr/local/lib/mavlink-device-agent-video.py";
+    for (i = 1; i < argc && j < 63; i++)
+      nargv[j++] = argv[i];
+    nargv[j] = NULL;
+    execv("/usr/bin/python3", nargv);
+    perror("execv python3");
+    return 127;
+  }
+}
+EOF
+  gcc -O2 -o "${out}" "${src}"
+  rm -f "${src}"
+  chmod 0755 "${out}"
+}
+
 mkdir -p /opt/video-pack
-cp /usr/local/bin/mavlink-device-agent-video /opt/video-pack/
+build_stub_elf v1 /opt/video-pack/mavlink-device-agent-video
+cp -a /opt/video-pack/mavlink-device-agent-video /usr/local/bin/mavlink-device-agent-video
 cp /src/packaging/install-video.sh /opt/video-pack/
 cp /src/packaging/mavlink-device-agent-video.service /opt/video-pack/
 chmod 0755 /opt/video-pack/install-video.sh /opt/video-pack/mavlink-device-agent-video
@@ -205,6 +241,16 @@ case "$cmd" in
     exit 3
     ;;
   daemon-reload) exit 0 ;;
+  restart)
+    unit="${2:-}"
+    if [[ "$unit" == "mavlink-device-agent-video" || "$unit" == "mavlink-device-agent-video.service" ]]; then
+      touch /run/mavlink-device-agent-video.active
+      mkdir -p /var/log
+      echo "state=streaming srt_connected=true auth=token event=restart" >> /var/log/mavlink-device-agent-video.journal
+      exit 0
+    fi
+    exit 1
+    ;;
   enable)
     # enable --now mavlink-device-agent-video.service
     shift
@@ -289,7 +335,13 @@ echo "${out}" | grep -q "latency_ms: 400" || fail "expected latency 400"
 pass "--check with unit identity"
 
 # --- install writes video.yaml root:mavlink-agent 0640 ---
-/opt/video-pack/install-video.sh --force >/dev/null
+set +e
+out="$(/opt/video-pack/install-video.sh --force 2>&1)"
+rc=$?
+set -e
+printf '%s\n' "$out" >&2
+[[ "${rc}" -eq 0 ]] || fail "first install exit ${rc}"
+echo "${out}" | grep -q "enabling and starting" || fail "expected fresh enable --now message"
 [[ -f /etc/mavlink-device-agent/video.yaml ]] || fail "video.yaml missing"
 owner="$(stat -c '%U:%G' /etc/mavlink-device-agent/video.yaml)"
 mode="$(stat -c '%a' /etc/mavlink-device-agent/video.yaml)"
@@ -298,7 +350,39 @@ mode="$(stat -c '%a' /etc/mavlink-device-agent/video.yaml)"
 [[ -f /etc/systemd/system/mavlink-device-agent-video.service ]] || fail "unit missing"
 grep -q 'SupplementaryGroups=dialout video' /etc/systemd/system/mavlink-device-agent-video.service \
   || fail "unit SupplementaryGroups"
+grep -a -q 'STUB_MARKER = "v1"' /usr/local/bin/mavlink-device-agent-video || fail "installed binary missing v1 marker"
 pass "install owner/mode/unit"
+
+# --- re-install while the target ELF is being executed (ETXTBSY with naive cp) ---
+/usr/local/bin/mavlink-device-agent-video busy >/tmp/busy-stub.log 2>&1 &
+busy_pid=$!
+sleep 0.2
+kill -0 "${busy_pid}" 2>/dev/null || fail "busy stub failed to start: $(cat /tmp/busy-stub.log)"
+# Confirm old cp fails with Text file busy while the ELF inode is mapped PROT_EXEC.
+set +e
+cp_out="$(cp -a /opt/video-pack/mavlink-device-agent-video /usr/local/bin/mavlink-device-agent-video 2>&1)"
+cp_rc=$?
+set -e
+[[ "${cp_rc}" -ne 0 ]] || fail "old cp should fail while binary is busy"
+echo "${cp_out}" | grep -qiE 'text file busy|EtXTBSY|cannot create' \
+  || fail "old cp error missing Text file busy: ${cp_out}"
+pass "old cp fails with Text file busy while binary runs"
+
+# New pack ELF with a different marker; install must succeed via atomic mv.
+build_stub_elf v2 /opt/video-pack/mavlink-device-agent-video
+set +e
+out="$(/opt/video-pack/install-video.sh --force 2>&1)"
+rc=$?
+set -e
+printf '%s\n' "$out" >&2
+[[ "${rc}" -eq 0 ]] || fail "reinstall over busy binary exit ${rc}: ${out}"
+echo "${out}" | grep -q "installed binary atomically" || fail "expected atomic install log"
+echo "${out}" | grep -q "restarting mavlink-device-agent-video" || fail "expected restart (unit was active)"
+grep -a -q 'STUB_MARKER = "v2"' /usr/local/bin/mavlink-device-agent-video || fail "new binary not in place"
+# Old busy process still runs the previous inode; new path has v2.
+kill "${busy_pid}" 2>/dev/null || true
+wait "${busy_pid}" 2>/dev/null || true
+pass "atomic reinstall over busy binary"
 
 # --- deliberately unreadable key → clear failure ---
 chmod 000 /etc/mavlink-device-agent/certs/client.key

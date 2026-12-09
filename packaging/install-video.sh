@@ -335,7 +335,9 @@ write_video_yaml() {
 
 write_unit() {
   mkdir -p "$(dirname "${UNIT_DST}")"
-  cat > "${UNIT_DST}" <<EOF
+  local tmp
+  tmp="${UNIT_DST}.tmp.$$"
+  cat > "${tmp}" <<EOF
 [Unit]
 Description=MAVLink device agent video (SRT publish) - staging
 After=network-online.target
@@ -363,7 +365,38 @@ IOSchedulingClass=idle
 [Install]
 WantedBy=multi-user.target
 EOF
+  mv -f "${tmp}" "${UNIT_DST}"
   log "wrote ${UNIT_DST}"
+}
+
+# Replace dst atomically: write temp in the same directory, then mv -f.
+# Never opens/truncates a running executable (avoids ETXTBSY / Text file busy).
+install_binary_atomic() {
+  local src="$1"
+  local dst="$2"
+  local dir tmp
+  dir="$(dirname "${dst}")"
+  mkdir -p "${dir}"
+  tmp="$(mktemp "${dir}/.mavlink-device-agent-video.XXXXXX")"
+  # shellcheck disable=SC2064
+  trap "rm -f '${tmp}'" RETURN
+  cp -a "${src}" "${tmp}"
+  chmod 0755 "${tmp}"
+  if [[ -z "${ROOT}" ]]; then
+    chown root:root "${tmp}"
+  else
+    chown root:root "${tmp}" 2>/dev/null || true
+  fi
+  mv -f "${tmp}" "${dst}"
+  trap - RETURN
+  log "installed binary atomically ${src} -> ${dst}"
+}
+
+unit_is_active() {
+  if [[ -n "${ROOT}" ]]; then
+    return 1
+  fi
+  systemctl is-active --quiet mavlink-device-agent-video.service 2>/dev/null
 }
 
 find_source_binary() {
@@ -543,12 +576,17 @@ do_install() {
   require_mavlink_agent
   resolve_unit_identity
   ensure_packages
-  local src
+  local src was_active=0
   src="$(find_source_binary)"
-  mkdir -p "$(dirname "${BIN_DST}")"
-  log "install binary ${src} -> ${BIN_DST}"
-  cp -a "${src}" "${BIN_DST}"
-  chmod 0755 "${BIN_DST}"
+  if [[ -z "${ROOT}" ]] && unit_is_active; then
+    was_active=1
+    log "video unit currently active; will restart after files are in place"
+  elif [[ -z "${ROOT}" ]]; then
+    log "video unit not active; will enable --now after files are in place"
+  fi
+  # Files first (atomic). Do not stop the running unit before replace so an
+  # abort midway leaves the previous process and prior on-disk binary usable.
+  install_binary_atomic "${src}" "${BIN_DST}"
   write_video_yaml
   write_unit
   touch "${MARKER}"
@@ -558,8 +596,15 @@ do_install() {
     return 0
   fi
   systemctl daemon-reload
+  # If check fails here, the previous running process (if any) is untouched.
   run_video_check_as_user "${BIN_DST}" "${VIDEO_YAML}"
-  systemctl enable --now mavlink-device-agent-video.service
+  if [[ "${was_active}" -eq 1 ]]; then
+    log "restarting mavlink-device-agent-video (was already active)"
+    systemctl restart mavlink-device-agent-video.service
+  else
+    log "enabling and starting mavlink-device-agent-video (fresh install)"
+    systemctl enable --now mavlink-device-agent-video.service
+  fi
   wait_active_and_status
   log "install complete"
 }
