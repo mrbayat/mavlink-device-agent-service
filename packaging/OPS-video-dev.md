@@ -1,63 +1,58 @@
-# OPS — install `agent video` on a Pi (dev / Phase 6b)
+# Agent video — ops (dev + staging)
 
-Does **not** modify `nfpm.yaml` or `install.sh` (Phase 10). Manual steps only.
-
-## Prerequisites
-
-- Phase 6a secured Video Service running on the Mac (`make up` in `mavlink-device-video-service`), with a policy snapshot that includes this DM Link.
-- Pi packages: `python3-gi`, GStreamer plugins (same set as Phase 0 `camera-probe.sh --check`), `v4l-utils`.
-- USB camera attached.
-- Client certificates already installed under `/etc/mavlink-device-agent/certs/` (same files as the MAVLink agent).
-
-## Certificate permissions (video unit user)
-
-`User=mavlink-agent` on `mavlink-device-agent-video.service`. Packaging / `install.sh` installs:
-
-- directory `/etc/mavlink-device-agent/certs` mode **0750**, owner **mavlink-agent:mavlink-agent**
-- `ca.pem`, `client.pem`, `client.key` mode **0640**, owner **mavlink-agent**
-
-The video unit **can read `client.key`**. No packaging change is required.
-
-## Build (from macOS)
+## Staging install (Pi with working MAVLink agent)
 
 ```bash
-cd mavlink-device-agent-service
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o mavlink-device-agent ./cmd/agent
-scp mavlink-device-agent pi@<pi>:/tmp/
+# From the dist tarball or packaging/ next to the linux/arm64 binary:
+sudo ./install-video.sh --check
+sudo ./install-video.sh                  # bitrate 1 Mbps, SRT latency 400 ms
+sudo ./install-video.sh --bitrate 800000 # if uplink is tight
+sudo ./install-video.sh --latency 500    # if srt_rtt_ms is higher
 ```
 
-## Install on Pi
+Options: `--srt-port 8890`, `--token-port 8443`, `--latency MS`, `--force` (backup + overwrite `video.yaml`), `--uninstall` (video binary/unit only).
+
+Prerequisite: the **DM Link Connection Package** (MAVLink agent) must already be installed (`/etc/mavlink-device-agent/agent.yaml` and the `mavlink-device-agent` unit). The video installer refuses to continue with a clear message if it is missing.
+
+`install-video.sh` reads **`/etc/mavlink-device-agent/agent.yaml`** keys `id`, `router`, `server_name`, `ca_file`, `cert_file`, `key_file` and writes `video.yaml` with:
+
+- `srt.streamid: publish:dm/<id>/cam0`
+- `srt.address: <router-host>:8890`
+- `srt.latency_ms: 400` (default; override with `--latency`)
+- `encoder.bitrate_bps: 1000000`
+- `auth.token_url: https://<router-host>:8443/v1/token`
+- same client certs as the MAVLink agent
+
+Config ownership: `root:<unit-group> 0640` so the unit user can read it.
+
+### SRT latency rule of thumb
+
+Set `srt.latency_ms` ≈ **2.5–4 × `srt_rtt_ms`**. Over the internet this deployment measured RTT ≈ 150 ms and 1–4 % uplink loss; `120` was too short for retransmits and the picture broke, **`400` was clean**. Higher latency adds that much picture delay.
+
+Binary: **`/usr/local/bin/mavlink-device-agent-video`** (does not replace `/usr/bin/mavlink-device-agent`).
+
+Unit limits: `Nice=10`, `CPUQuota=150%`, `MemoryMax=256M`, `IOSchedulingClass=idle`.
+
+Removal: `sudo ./install-video.sh --uninstall` then optionally delete `video.yaml`. MAVLink service stays running.
+
+## Status line
+
+Every `status_interval` (10 s): state, fps, app bytes/s, `srt_connected`, `srt_rtt_ms`, interval loss/retrans, `srt_send_buf`, reconnects, `auth=`, `token_errors`.
+
+## Recognising an uplink that cannot carry the bitrate
+
+| Symptom | Meaning | Action |
+|---|---|---|
+| `srt_rtt_ms` keeps rising (seconds) | Send queue building on a slow link | Lower `encoder.bitrate_bps`, restart unit |
+| `srt_interval_loss` ≈ packets sent in the interval | Almost everything needs ARQ / is dropped | Lower bitrate; check LTE/Wi-Fi |
+| `srt_send_buf` stuck in hundreds of KB | >1 s of video buffered in SRT | Lower bitrate; Phase 5 controller will automate this |
+| Grey / broken picture with moderate loss | `latency_ms` too low for RTT | Raise `--latency` (see rule of thumb) |
 
 ```bash
-sudo install -m 0755 /tmp/mavlink-device-agent /usr/bin/mavlink-device-agent
-sudo mkdir -p /etc/mavlink-device-agent
-sudo cp packaging/video.yaml.example /etc/mavlink-device-agent/video.yaml
-# Edit:
-#   srt.address → Mac LAN IP:8890
-#   srt.streamid → publish:dm/<THIS DM LINK id from agent.yaml>/cam0
-#   auth.token_url → https://<Mac LAN IP>:8443/v1/token
-#   auth.ca_file/cert_file/key_file → leave defaults (same as MAVLink)
-sudo nano /etc/mavlink-device-agent/video.yaml
-
-sudo cp packaging/mavlink-device-agent-video.service /lib/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now mavlink-device-agent-video
+sudo systemctl restart mavlink-device-agent-video
+sudo journalctl -u mavlink-device-agent-video -f
 ```
 
-## Check
+## Dev (Mac / open stack)
 
-```bash
-sudo -u mavlink-agent /usr/bin/mavlink-device-agent video --check --config /etc/mavlink-device-agent/video.yaml
-# Expect: OK token publish HTTP 200 (never prints the token)
-journalctl -u mavlink-device-agent-video -f
-# Grep: event=token_denied / token_unavailable / token_error; never a raw token value
-```
-
-## Open stack (DEV ONLY)
-
-Set `auth.mode: none` and use the Phase 1 open MediaMTX (`make up-open`). Logs `auth disabled — DEV ONLY`.
-
-## Notes
-
-- MAVLink unit `mavlink-device-agent` is unchanged. Restarting the video unit must not touch it.
-- Streamid in config stays bare `publish:dm/<id>/cam0`. The process appends `:token:<token>` only on the wire.
+See Phase 2 / 6b docs: `auth.mode: none` only against the open MediaMTX stack; staging and production use `auth.mode: token`.

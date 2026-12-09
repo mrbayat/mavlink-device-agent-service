@@ -9,15 +9,20 @@ User=mavlink-agent
 Group=mavlink-agent
 # Camera access (same user model as MAVLink agent; video group for /dev/video*).
 SupplementaryGroups=dialout video
-ExecStart=/usr/bin/mavlink-device-agent video --config /etc/mavlink-device-agent/video.yaml
+# Staging pack installs a separate binary so the MAVLink agent path is unchanged.
+ExecStart=/usr/local/bin/mavlink-device-agent-video video --config /etc/mavlink-device-agent/video.yaml
 Restart=always
 RestartSec=2
 StandardOutput=journal
 StandardError=journal
 RuntimeDirectory=mavlink-device-agent-video
 RuntimeDirectoryMode=0700
-# Phase 4 will add CPUQuota / MemoryMax / CPUAffinity / Nice / IOSchedulingClass here.
-# Do not set resource limits in Phase 2.
+# Conservative MAVLink protection (ARCHITECTURE §5.2). Measured video use is
+# ~13% of one core and ~50 MB total, so these limits must not affect normal streaming.
+Nice=10
+CPUQuota=150%
+MemoryMax=256M
+IOSchedulingClass=idle
 
 [Install]
 WantedBy=multi-user.target

@@ -15,7 +15,7 @@ video:
     # Bare form only. <dm_link_id> MUST be this DM Link's agent.yaml `id`,
     # otherwise token fetch returns 403.
     streamid: "publish:dm/pi01/cam0"
-    latency_ms: 120
+    latency_ms: 400
     peer_idle_timeout: 5s
     passphrase: ""
     queue_ms: 500

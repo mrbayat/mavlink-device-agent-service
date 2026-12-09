@@ -1,0 +1,469 @@
+#!/usr/bin/env bash
+# Staging install for agent video on a Pi that already has the MAVLink agent.
+# Additive: does not replace /usr/bin/mavlink-device-agent or its unit.
+set -euo pipefail
+
+MODE=install
+ROOT=""
+SRT_PORT=8890
+TOKEN_PORT=8443
+BITRATE=1000000
+LATENCY_MS=400
+FORCE=0
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+log() { printf '%s\n' "$*" >&2; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: sudo ./install-video.sh [--check|--uninstall|--force] [--root DIR]
+       [--srt-port N] [--token-port N] [--bitrate BPS] [--latency MS]
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) MODE=check; shift ;;
+    --uninstall) MODE=uninstall; shift ;;
+    --force) FORCE=1; shift ;;
+    --root)
+      [[ $# -ge 2 ]] || die "--root needs a directory"
+      ROOT="${2%/}"
+      [[ "${ROOT}" == "/" ]] && ROOT=""
+      shift 2
+      ;;
+    --srt-port) SRT_PORT="$2"; shift 2 ;;
+    --token-port) TOKEN_PORT="$2"; shift 2 ;;
+    --bitrate) BITRATE="$2"; shift 2 ;;
+    --latency) LATENCY_MS="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown arg: $1" ;;
+  esac
+done
+
+# ROOT="" means real filesystem "/". Paths never start with "//".
+ETC="${ROOT}/etc/mavlink-device-agent"
+AGENT_YAML="${ETC}/agent.yaml"
+VIDEO_YAML="${ETC}/video.yaml"
+BIN_DST="${ROOT}/usr/local/bin/mavlink-device-agent-video"
+UNIT_DST="${ROOT}/etc/systemd/system/mavlink-device-agent-video.service"
+MARKER="${ETC}/.video-staging-installed"
+CAMERA_DEV="/dev/video0"
+
+host_from_router() {
+  local r="$1"
+  printf '%s\n' "${r%%:*}"
+}
+
+require_mavlink_agent() {
+  if [[ ! -f "${AGENT_YAML}" ]]; then
+    die "MAVLink agent is not installed (missing ${AGENT_YAML}). Install the DM Link Connection Package first."
+  fi
+}
+
+parse_agent_yaml() {
+  require_mavlink_agent
+  python3 - "${AGENT_YAML}" <<'PY'
+import sys
+path = sys.argv[1]
+keys = {}
+for line in open(path, encoding="utf-8"):
+    line = line.split("#", 1)[0].rstrip()
+    if ":" not in line or line.startswith(" ") or line.startswith("\t"):
+        continue
+    k, _, v = line.partition(":")
+    keys[k.strip()] = v.strip().strip('"').strip("'")
+need = ("id", "router", "ca_file", "cert_file", "key_file")
+for k in need:
+    if not keys.get(k):
+        raise SystemExit(f"agent.yaml missing {k}")
+print(keys["id"])
+print(keys["router"])
+print(keys.get("server_name") or keys["router"].split(":")[0])
+print(keys["ca_file"])
+print(keys["cert_file"])
+print(keys["key_file"])
+PY
+}
+
+# Resolve User=/Group= without calling die inside command substitutions.
+# Prefers systemctl; falls back to unit files under etc, usr/lib, lib.
+read_unit_key() {
+  local key="$1"
+  local val=""
+  local f
+  if [[ -z "${ROOT}" ]] && command -v systemctl >/dev/null 2>&1; then
+    val="$(systemctl show -p "${key}" --value mavlink-device-agent 2>/dev/null || true)"
+    val="$(printf '%s' "${val}" | tr -d '[:space:]')"
+    if [[ -n "${val}" ]]; then
+      printf '%s\n' "${val}"
+      return 0
+    fi
+  fi
+  for f in \
+    "${ROOT}/etc/systemd/system/mavlink-device-agent.service" \
+    "${ROOT}/usr/lib/systemd/system/mavlink-device-agent.service" \
+    "${ROOT}/lib/systemd/system/mavlink-device-agent.service"
+  do
+    if [[ -f "${f}" ]]; then
+      val="$(awk -F= -v k="${key}" '$1==k{print $2; exit}' "${f}" | tr -d '[:space:]')"
+      if [[ -n "${val}" ]]; then
+        printf '%s\n' "${val}"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+resolve_unit_identity() {
+  local user="" group=""
+  if ! user="$(read_unit_key User)"; then
+    die "cannot resolve User= for mavlink-device-agent (is the DM Link Connection Package installed?)"
+  fi
+  if ! group="$(read_unit_key Group)"; then
+    group="${user}"
+  fi
+  if [[ -z "${ROOT}" ]] && ! id "${user}" >/dev/null 2>&1; then
+    die "unit user ${user} does not exist"
+  fi
+  UNIT_USER="${user}"
+  UNIT_GROUP="${group}"
+}
+
+apt_pkgs=(
+  gstreamer1.0-tools
+  gstreamer1.0-plugins-base
+  gstreamer1.0-plugins-good
+  gstreamer1.0-plugins-bad
+  gstreamer1.0-libav
+  python3-gi
+  gir1.2-gstreamer-1.0
+  gir1.2-gst-plugins-base-1.0
+  v4l-utils
+)
+
+ensure_packages() {
+  if [[ -n "${ROOT}" ]]; then
+    log "skip apt (root=${ROOT:-/})"
+    return
+  fi
+  log "checking apt packages: ${apt_pkgs[*]}"
+  local missing=()
+  local p
+  for p in "${apt_pkgs[@]}"; do
+    if ! dpkg -s "$p" >/dev/null 2>&1; then
+      missing+=("$p")
+    fi
+  done
+  if [[ ${#missing[@]} -eq 0 ]]; then
+    log "apt packages already present"
+    return
+  fi
+  log "installing: ${missing[*]}"
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
+}
+
+generate_video_yaml_to() {
+  local dest="$1"
+  local id router server_name ca cert key host
+  {
+    read -r id
+    read -r router
+    read -r server_name
+    read -r ca
+    read -r cert
+    read -r key
+  } < <(parse_agent_yaml)
+  host="$(host_from_router "${router}")"
+  cat > "${dest}" <<EOF
+# Generated by packaging/install-video.sh from agent.yaml (id/router/certs).
+video:
+  enabled: true
+  camera:
+    device: auto
+    width: 1280
+    height: 720
+    fps: 30
+  encoder:
+    bitrate_bps: ${BITRATE}
+    gop: 20
+  srt:
+    address: "${host}:${SRT_PORT}"
+    streamid: "publish:dm/${id}/cam0"
+    latency_ms: ${LATENCY_MS}
+    peer_idle_timeout: 5s
+    passphrase: ""
+    queue_ms: 500
+  auth:
+    mode: token
+    token_url: "https://${host}:${TOKEN_PORT}/v1/token"
+    server_name: "${server_name}"
+    ca_file: "${ca}"
+    cert_file: "${cert}"
+    key_file: "${key}"
+    timeout: 5s
+  stall_timeout: 3s
+  startup_timeout: 10s
+  status_interval: 10s
+EOF
+}
+
+write_video_yaml() {
+  if [[ -f "${VIDEO_YAML}" && "${FORCE}" -ne 1 ]]; then
+    die "${VIDEO_YAML} exists (use --force to backup and overwrite)"
+  fi
+  if [[ -f "${VIDEO_YAML}" && "${FORCE}" -eq 1 ]]; then
+    local bak
+    bak="${VIDEO_YAML}.bak.$(date +%Y%m%d%H%M%S)"
+    log "backup ${VIDEO_YAML} -> ${bak}"
+    cp -a "${VIDEO_YAML}" "${bak}"
+  fi
+  mkdir -p "${ETC}"
+  generate_video_yaml_to "${VIDEO_YAML}.tmp"
+  mv "${VIDEO_YAML}.tmp" "${VIDEO_YAML}"
+  chmod 0640 "${VIDEO_YAML}"
+  # root:unit-group so the service user can read (unit runs as UNIT_USER).
+  if [[ -z "${ROOT}" ]]; then
+    chown "root:${UNIT_GROUP}" "${VIDEO_YAML}"
+    if ! sudo -u "${UNIT_USER}" test -r "${VIDEO_YAML}"; then
+      die "${UNIT_USER} cannot read ${VIDEO_YAML} (owner/mode)"
+    fi
+  else
+    # Fake-root: record intended ownership for tests (chown may be a no-op).
+    chown "root:${UNIT_GROUP}" "${VIDEO_YAML}" 2>/dev/null || true
+    printf '%s\n' "root:${UNIT_GROUP}" > "${VIDEO_YAML}.owner"
+    log "intended owner root:${UNIT_GROUP} mode 0640"
+  fi
+  log "wrote ${VIDEO_YAML}"
+}
+
+write_unit() {
+  mkdir -p "$(dirname "${UNIT_DST}")"
+  cat > "${UNIT_DST}" <<EOF
+[Unit]
+Description=MAVLink device agent video (SRT publish) — staging
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${UNIT_USER}
+Group=${UNIT_GROUP}
+SupplementaryGroups=dialout video
+ExecStart=/usr/local/bin/mavlink-device-agent-video video --config /etc/mavlink-device-agent/video.yaml
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+RuntimeDirectory=mavlink-device-agent-video
+RuntimeDirectoryMode=0700
+# Conservative MAVLink protection (ARCHITECTURE §5.2). Measured video use is
+# ~13% of one core and ~50 MB total, so these limits must not affect normal streaming.
+Nice=10
+CPUQuota=150%
+MemoryMax=256M
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  log "wrote ${UNIT_DST}"
+}
+
+find_source_binary() {
+  if [[ -x "${SCRIPT_DIR}/mavlink-device-agent-video" ]]; then
+    printf '%s\n' "${SCRIPT_DIR}/mavlink-device-agent-video"
+    return 0
+  fi
+  if [[ -x "${SCRIPT_DIR}/../dist/mavlink-device-agent-video" ]]; then
+    printf '%s\n' "${SCRIPT_DIR}/../dist/mavlink-device-agent-video"
+    return 0
+  fi
+  if [[ -z "${ROOT}" && -x /usr/bin/mavlink-device-agent ]]; then
+    printf '%s\n' /usr/bin/mavlink-device-agent
+    return 0
+  fi
+  if [[ -n "${ROOT}" && -x "${ROOT}/usr/bin/mavlink-device-agent" ]]; then
+    printf '%s\n' "${ROOT}/usr/bin/mavlink-device-agent"
+    return 0
+  fi
+  die "no video binary found next to script or /usr/bin/mavlink-device-agent"
+}
+
+run_video_check_as_user() {
+  local bin="$1"
+  local cfg="$2"
+  if [[ -n "${ROOT}" ]]; then
+    log "skip video --check as user (root=${ROOT:-/})"
+    return 0
+  fi
+  if [[ ! -x "${bin}" ]]; then
+    die "binary not executable: ${bin}"
+  fi
+  log "running: sudo -u ${UNIT_USER} ${bin} video --check --config ${cfg}"
+  if ! sudo -u "${UNIT_USER}" "${bin}" video --check --config "${cfg}"; then
+    die "video --check failed (want token HTTP 200)"
+  fi
+}
+
+wait_active_and_status() {
+  local line
+  local wait_i
+  for wait_i in 1 2 3 4 5 6 7 8 9 10; do
+    if systemctl is-active --quiet mavlink-device-agent-video.service; then
+      break
+    fi
+    sleep 1
+    : "${wait_i}"
+  done
+  if ! systemctl is-active --quiet mavlink-device-agent-video.service; then
+    systemctl status mavlink-device-agent-video.service --no-pager || true
+    die "mavlink-device-agent-video is not active"
+  fi
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    line="$(journalctl -u mavlink-device-agent-video.service -n 50 --no-pager 2>/dev/null | grep -E 'srt_connected=' | tail -n 1 || true)"
+    if [[ -n "${line}" ]]; then
+      log "status: ${line}"
+      if echo "${line}" | grep -q 'srt_connected=true'; then
+        return 0
+      fi
+    fi
+    sleep 1
+    : "${attempt}"
+  done
+  journalctl -u mavlink-device-agent-video.service -n 30 --no-pager || true
+  die "unit active but status line missing srt_connected=true"
+}
+
+do_uninstall() {
+  log "uninstall video staging pieces only"
+  if [[ -z "${ROOT}" ]]; then
+    systemctl disable --now mavlink-device-agent-video.service 2>/dev/null || true
+  fi
+  rm -f "${UNIT_DST}" "${BIN_DST}" "${MARKER}" "${VIDEO_YAML}.owner"
+  if [[ -f "${VIDEO_YAML}" ]]; then
+    log "leaving ${VIDEO_YAML} in place (remove manually if desired)"
+  fi
+  if [[ -z "${ROOT}" ]]; then
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  log "MAVLink agent unit/binary untouched"
+}
+
+do_check() {
+  log "check mode (no install changes)"
+  require_mavlink_agent
+  resolve_unit_identity
+  log "unit user=${UNIT_USER} group=${UNIT_GROUP}"
+
+  if [[ -z "${ROOT}" ]]; then
+    if systemctl cat mavlink-device-agent >/dev/null 2>&1; then
+      local st
+      st="$(systemctl is-active mavlink-device-agent 2>/dev/null || true)"
+      log "mavlink-device-agent unit: ${st}"
+      if [[ "${st}" != "active" ]]; then
+        die "MAVLink agent unit is not active (install/start the DM Link Connection Package first)"
+      fi
+    else
+      die "MAVLink agent unit not found (install the DM Link Connection Package first)"
+    fi
+  else
+    log "skip systemctl agent check (root=${ROOT:-/})"
+  fi
+
+  local id router server_name ca cert key
+  {
+    read -r id
+    read -r router
+    read -r server_name
+    read -r ca
+    read -r cert
+    read -r key
+  } < <(parse_agent_yaml)
+  log "agent.yaml id=${id} router=${router} server_name=${server_name}"
+  log "certs ca=${ca} cert=${cert} key=${key}"
+
+  if [[ -z "${ROOT}" ]]; then
+    local f
+    for f in "${ca}" "${cert}" "${key}"; do
+      if ! sudo -u "${UNIT_USER}" test -r "${f}"; then
+        die "${UNIT_USER} cannot read ${f}"
+      fi
+      log "readable by ${UNIT_USER}: ${f}"
+    done
+    if [[ -e "${CAMERA_DEV}" ]]; then
+      if sudo -u "${UNIT_USER}" test -r "${CAMERA_DEV}"; then
+        log "camera readable: ${CAMERA_DEV}"
+      else
+        log "WARNING: ${UNIT_USER} cannot read ${CAMERA_DEV}"
+      fi
+    else
+      log "WARNING: ${CAMERA_DEV} not present"
+    fi
+  fi
+
+  if [[ -z "${ROOT}" ]]; then
+    ensure_packages
+  else
+    log "skip apt (root=${ROOT:-/})"
+  fi
+
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/video-check.XXXXXX.yaml")"
+  # shellcheck disable=SC2064
+  trap "rm -f '${tmp}'" RETURN
+  generate_video_yaml_to "${tmp}"
+  log "---- generated video.yaml ----"
+  cat "${tmp}" >&2
+
+  local bin=""
+  if [[ -x "${BIN_DST}" ]]; then
+    bin="${BIN_DST}"
+  elif [[ -z "${ROOT}" && -x /usr/bin/mavlink-device-agent ]]; then
+    bin=/usr/bin/mavlink-device-agent
+  elif [[ -x "${SCRIPT_DIR}/mavlink-device-agent-video" ]]; then
+    bin="${SCRIPT_DIR}/mavlink-device-agent-video"
+  fi
+  if [[ -n "${bin}" && -z "${ROOT}" ]]; then
+    run_video_check_as_user "${bin}" "${tmp}"
+  else
+    log "skip video --check (no binary or fake-root)"
+  fi
+  log "CHECK OK"
+}
+
+do_install() {
+  require_mavlink_agent
+  resolve_unit_identity
+  ensure_packages
+  local src
+  src="$(find_source_binary)"
+  mkdir -p "$(dirname "${BIN_DST}")"
+  log "install binary ${src} -> ${BIN_DST}"
+  cp -a "${src}" "${BIN_DST}"
+  chmod 0755 "${BIN_DST}"
+  write_video_yaml
+  write_unit
+  touch "${MARKER}"
+  if [[ -n "${ROOT}" ]]; then
+    log "skip systemctl (root=${ROOT:-/})"
+    log "install complete (fake-root)"
+    return 0
+  fi
+  systemctl daemon-reload
+  run_video_check_as_user "${BIN_DST}" "${VIDEO_YAML}"
+  systemctl enable --now mavlink-device-agent-video.service
+  wait_active_and_status
+  log "install complete"
+}
+
+case "${MODE}" in
+  check) do_check ;;
+  uninstall) do_uninstall ;;
+  install) do_install ;;
+  *) die "bad mode" ;;
+esac

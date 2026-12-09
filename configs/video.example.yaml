@@ -11,7 +11,7 @@ video:
   srt:
     address: "127.0.0.1:8890"
     streamid: "publish:dm/pi01/cam0"
-    latency_ms: 120
+    latency_ms: 400
     peer_idle_timeout: 5s
     passphrase: ""
     queue_ms: 500
