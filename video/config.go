@@ -27,12 +27,23 @@ type rawVideo struct {
 	Camera         rawCamera  `yaml:"camera"`
 	Encoder        rawEncoder `yaml:"encoder"`
 	SRT            rawSRT     `yaml:"srt"`
+	Auth           rawAuth    `yaml:"auth"`
 	RuntimeDir     string     `yaml:"runtime_dir"`
 	StallTimeout   string     `yaml:"stall_timeout"`
 	StartupTimeout string     `yaml:"startup_timeout"`
 	StatusInterval string     `yaml:"status_interval"`
 	Python         string     `yaml:"python"`
 	IDRMethod      string     `yaml:"idr_method"`
+}
+
+type rawAuth struct {
+	Mode       string `yaml:"mode"`
+	TokenURL   string `yaml:"token_url"`
+	ServerName string `yaml:"server_name"`
+	CAFile     string `yaml:"ca_file"`
+	CertFile   string `yaml:"cert_file"`
+	KeyFile    string `yaml:"key_file"`
+	Timeout    string `yaml:"timeout"`
 }
 
 type rawCamera struct {
@@ -78,6 +89,7 @@ type File struct {
 	StatusInterval  time.Duration
 	Python          string
 	IDRMethod       string
+	Auth            AuthConfig
 }
 
 // Load reads and validates a video YAML file (top-level `video:` key).
@@ -196,8 +208,18 @@ func validate(in rawVideo) (*File, error) {
 	if _, _, err := net.SplitHostPort(f.SRTAddress); err != nil {
 		return nil, fmt.Errorf("%w: srt.address host:port", ErrInvalidConfig)
 	}
+	auth, err := resolveAuth(in.Auth)
+	if err != nil {
+		return nil, err
+	}
+	f.Auth = auth
 	if err := ValidateStreamID(f.StreamID); err != nil {
 		return nil, err
+	}
+	if f.Auth.Mode == AuthModeToken {
+		if err := ValidateBareStreamID(f.StreamID); err != nil {
+			return nil, err
+		}
 	}
 	if f.BitrateBPS <= 0 || f.GOP <= 0 || f.Width <= 0 || f.Height <= 0 || f.FPS <= 0 {
 		return nil, fmt.Errorf("%w: camera/encoder bounds", ErrInvalidConfig)
@@ -220,6 +242,17 @@ func ValidateStreamID(streamID string) error {
 	path := parts[1]
 	if !streamPathRE.MatchString(path) {
 		return fmt.Errorf("%w: streamid path must match dm/<id>/camN", ErrInvalidConfig)
+	}
+	return nil
+}
+
+// ValidateBareStreamID rejects credentials embedded in the configured streamid.
+func ValidateBareStreamID(streamID string) error {
+	if err := ValidateStreamID(streamID); err != nil {
+		return err
+	}
+	if strings.Count(streamID, ":") != 1 {
+		return fmt.Errorf("%w: streamid must be bare publish:<path> in token mode (no credentials in config)", ErrInvalidConfig)
 	}
 	return nil
 }

@@ -1,4 +1,4 @@
-# Phase 2 — agent video (separate file; MAVLink agent.yaml untouched)
+# Phase 6b — agent video (separate file; MAVLink agent.yaml untouched)
 video:
   enabled: true
   camera:
@@ -12,11 +12,23 @@ video:
   srt:
     # Mac LAN IP running mavlink-device-video-service
     address: "192.168.1.10:8890"
+    # Bare form only. <dm_link_id> MUST be this DM Link's agent.yaml `id`,
+    # otherwise token fetch returns 403.
     streamid: "publish:dm/pi01/cam0"
     latency_ms: 120
     peer_idle_timeout: 5s
     passphrase: ""
-    queue_ms: 500          # send-queue depth ≈ 0.5 s at bitrate_bps (min 64 chunks)
+    queue_ms: 500
+  auth:
+    # Default is token (secure). Use mode: none only for the open Phase 1 stack.
+    mode: token
+    token_url: "https://192.168.1.10:8443/v1/token"
+    server_name: ""   # defaults to host of token_url
+    # Defaults match the MAVLink agent certs (mavlink-agent can read client.key: 0640, owner mavlink-agent).
+    ca_file:   "/etc/mavlink-device-agent/certs/ca.pem"
+    cert_file: "/etc/mavlink-device-agent/certs/client.pem"
+    key_file:  "/etc/mavlink-device-agent/certs/client.key"
+    timeout: 5s
   runtime_dir: ""
   stall_timeout: 3s
   startup_timeout: 10s

@@ -26,6 +26,7 @@ type Supervisor struct {
 	log    *logger
 	script string
 	python string
+	tokens *TokenClient
 
 	resolveCamera func(string) (string, error)
 	deviceExists  func(string) bool
@@ -64,8 +65,13 @@ func NewSupervisor(cfg *File, scriptPath string, stderr io.Writer) *Supervisor {
 	s.resolveCamera = ResolveCamera
 	s.deviceExists = DeviceExists
 	s.startRunner = startRunner
+	if cfg.Auth.Mode == AuthModeToken {
+		s.tokens = newTokenClient(cfg.Auth, s.log)
+	} else {
+		s.log.event("event", "auth_disabled", "note", "DEV ONLY")
+	}
 	s.newSRT = func() srtDialer {
-		return newSRTClient(cfg.SRTAddress, cfg.StreamID, cfg.Passphrase, cfg.Latency, cfg.PeerIdleTimeout, s.log)
+		return newSRTClient(cfg.SRTAddress, cfg.StreamID, cfg.Passphrase, cfg.Latency, cfg.PeerIdleTimeout, s.tokens, s.log)
 	}
 	return s
 }
@@ -328,6 +334,12 @@ func (s *Supervisor) emitStatus(srtClient srtDialer, queue *DropOldestQueue, app
 	if r := s.getRunner(); r != nil {
 		pid = r.PID()
 	}
+	authMode := AuthModeNone
+	var tokenErrs uint64
+	if s.tokens != nil {
+		authMode = s.tokens.Mode()
+		tokenErrs = s.tokens.SwapErrors()
+	}
 	s.log.event(
 		"event", "status",
 		"service", "video",
@@ -346,6 +358,8 @@ func (s *Supervisor) emitStatus(srtClient srtDialer, queue *DropOldestQueue, app
 		"srt_interval_mbps", fmt.Sprintf("%.3f", sendRate),
 		"srt_reconnects", strconv.FormatUint(srtClient.Reconnects(), 10),
 		"stats_ok", strconv.FormatBool(sok),
+		"auth", authMode,
+		"token_errors", strconv.FormatUint(tokenErrs, 10),
 	)
 }
 

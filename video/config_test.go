@@ -16,6 +16,43 @@ func TestValidateStreamID(t *testing.T) {
 			t.Fatalf("expected error for %q", bad)
 		}
 	}
+	if err := ValidateBareStreamID("publish:dm/pi01/cam0:token:secret"); err == nil {
+		t.Fatal("credentials in streamid must be rejected in token mode")
+	}
+	if err := ValidateBareStreamID("publish:dm/pi01/cam0"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAuthTokenModeRequiresHTTPS(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video.yaml")
+	_ = os.WriteFile(path, []byte(`
+video:
+  srt:
+    address: "127.0.0.1:8890"
+    streamid: "publish:dm/pi01/cam0"
+  auth:
+    mode: token
+    token_url: "http://localhost:8443/v1/token"
+`), 0o644)
+	if _, err := Load(path); err == nil {
+		t.Fatal("non-https token_url must fail")
+	}
+}
+
+func TestAuthDefaultIsToken(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "video.yaml")
+	_ = os.WriteFile(path, []byte(`
+video:
+  srt:
+    address: "127.0.0.1:8890"
+    streamid: "publish:dm/pi01/cam0"
+`), 0o644)
+	if _, err := Load(path); err == nil {
+		t.Fatal("default token mode without token_url must fail")
+	}
 }
 
 func TestLoadDefaults(t *testing.T) {
@@ -23,6 +60,8 @@ func TestLoadDefaults(t *testing.T) {
 	path := filepath.Join(dir, "video.yaml")
 	content := []byte(`
 video:
+  auth:
+    mode: none
   srt:
     address: "192.168.1.10:8890"
     streamid: "publish:dm/pi01/cam0"
@@ -48,6 +87,9 @@ video:
 	}
 	if f.QueueMS != 500 {
 		t.Fatalf("queue_ms=%d", f.QueueMS)
+	}
+	if f.Auth.Mode != AuthModeNone {
+		t.Fatalf("auth.mode=%s", f.Auth.Mode)
 	}
 	cap := f.QueueCap()
 	if cap < 64 || cap != QueueCapChunks(2500000, 500) {
@@ -79,6 +121,8 @@ func TestLoadPeerIdleTimeout(t *testing.T) {
 	path := filepath.Join(dir, "video.yaml")
 	_ = os.WriteFile(path, []byte(`
 video:
+  auth:
+    mode: none
   srt:
     address: "127.0.0.1:8890"
     streamid: "publish:dm/pi01/cam0"
@@ -98,6 +142,8 @@ func TestLoadRejectsShortPeerIdleTimeout(t *testing.T) {
 	path := filepath.Join(dir, "video.yaml")
 	_ = os.WriteFile(path, []byte(`
 video:
+  auth:
+    mode: none
   srt:
     address: "127.0.0.1:8890"
     streamid: "publish:dm/pi01/cam0"

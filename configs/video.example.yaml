@@ -15,6 +15,8 @@ video:
     peer_idle_timeout: 5s
     passphrase: ""
     queue_ms: 500
+  auth:
+    mode: none   # DEV ONLY open stack; production uses mode: token
   stall_timeout: 3s
   startup_timeout: 10s
   status_interval: 10s

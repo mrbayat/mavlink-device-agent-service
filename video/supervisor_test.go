@@ -23,6 +23,7 @@ func testCfg(t *testing.T, addr string) *File {
 			StreamID:  "publish:dm/test/cam0",
 			LatencyMS: 120,
 		},
+		Auth:           rawAuth{Mode: AuthModeNone},
 		StallTimeout:   "400ms",
 		StatusInterval: "1h",
 	})

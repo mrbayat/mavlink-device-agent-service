@@ -2,6 +2,7 @@ package video
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -15,10 +16,11 @@ const statsPollInterval = 500 * time.Millisecond
 // SRTClient dials MediaMTX as caller and pumps TS chunks.
 type SRTClient struct {
 	addr            string
-	streamID        string
+	streamID        string // bare publish:<path>
 	latency         time.Duration
 	peerIdleTimeout time.Duration
 	passphrase      string
+	tokens          *TokenClient
 	log             *logger
 
 	mu        sync.Mutex
@@ -30,7 +32,7 @@ type SRTClient struct {
 	tracker statsTracker
 }
 
-func newSRTClient(addr, streamID, passphrase string, latency, peerIdleTimeout time.Duration, log *logger) *SRTClient {
+func newSRTClient(addr, streamID, passphrase string, latency, peerIdleTimeout time.Duration, tokens *TokenClient, log *logger) *SRTClient {
 	if peerIdleTimeout <= 0 {
 		peerIdleTimeout = 5 * time.Second
 	}
@@ -40,6 +42,7 @@ func newSRTClient(addr, streamID, passphrase string, latency, peerIdleTimeout ti
 		latency:         latency,
 		peerIdleTimeout: peerIdleTimeout,
 		passphrase:      passphrase,
+		tokens:          tokens,
 		log:             log,
 	}
 }
@@ -49,9 +52,9 @@ func (c *SRTClient) Reconnects() uint64    { return c.reconnect.Load() }
 func (c *SRTClient) BytesSent() uint64     { return c.bytesSent.Load() }
 func (c *SRTClient) SwapBytesSent() uint64 { return c.bytesSent.Swap(0) }
 
-func (c *SRTClient) dialConfig() srt.Config {
+func (c *SRTClient) dialConfig(streamID string) srt.Config {
 	cfg := srt.DefaultConfig()
-	cfg.StreamId = c.streamID
+	cfg.StreamId = streamID
 	cfg.Latency = c.latency
 	cfg.ReceiverLatency = c.latency
 	cfg.PeerLatency = c.latency
@@ -62,6 +65,21 @@ func (c *SRTClient) dialConfig() srt.Config {
 	return cfg
 }
 
+func (c *SRTClient) resolveStreamID(ctx context.Context) (string, error) {
+	if c.tokens == nil || c.tokens.Mode() != AuthModeToken {
+		return c.streamID, nil
+	}
+	path, err := StreamPath(c.streamID)
+	if err != nil {
+		return "", err
+	}
+	tok, err := c.tokens.Fetch(ctx, tokenActionPublish, path)
+	if err != nil {
+		return "", err
+	}
+	return StreamIDWithToken(c.streamID, tok)
+}
+
 // Run reconnects forever until ctx cancelled. onConnect is called after each successful dial.
 func (c *SRTClient) Run(ctx context.Context, chunks <-chan []byte, onConnect func()) {
 	attempt := 0
@@ -69,9 +87,20 @@ func (c *SRTClient) Run(ctx context.Context, chunks <-chan []byte, onConnect fun
 		if ctx.Err() != nil {
 			return
 		}
-		conn, err := srt.Dial("srt", c.addr, c.dialConfig())
+		streamID, err := c.resolveStreamID(ctx)
 		if err != nil {
-			c.log.event("event", "srt_dial_error", "err", err.Error(), "backoff", backoffDelay(attempt, randUnit()).String())
+			c.log.event("event", "srt_skip_dial", "err", tokenErrLabel(err), "streamid", RedactStreamID(c.streamID),
+				"backoff", backoffDelay(attempt, randUnit()).String())
+			if !sleepCtx(ctx, backoffDelay(attempt, randUnit())) {
+				return
+			}
+			attempt++
+			continue
+		}
+		conn, err := srt.Dial("srt", c.addr, c.dialConfig(streamID))
+		if err != nil {
+			c.log.event("event", "srt_dial_error", "err", err.Error(), "streamid", RedactStreamID(c.streamID),
+				"backoff", backoffDelay(attempt, randUnit()).String())
 			if !sleepCtx(ctx, backoffDelay(attempt, randUnit())) {
 				return
 			}
@@ -85,7 +114,7 @@ func (c *SRTClient) Run(ctx context.Context, chunks <-chan []byte, onConnect fun
 		c.mu.Unlock()
 		c.connected.Store(true)
 		c.reconnect.Add(1)
-		c.log.event("event", "srt_connected", "addr", c.addr, "streamid", c.streamID)
+		c.log.event("event", "srt_connected", "addr", c.addr, "streamid", RedactStreamID(c.streamID))
 		if onConnect != nil {
 			onConnect()
 		}
@@ -107,6 +136,17 @@ func (c *SRTClient) Run(ctx context.Context, chunks <-chan []byte, onConnect fun
 			return
 		}
 		attempt++
+	}
+}
+
+func tokenErrLabel(err error) string {
+	switch {
+	case errors.Is(err, ErrTokenDenied):
+		return "token_denied"
+	case errors.Is(err, ErrTokenUnavailable):
+		return "token_unavailable"
+	default:
+		return "token_error"
 	}
 }
 
@@ -148,8 +188,6 @@ func (c *SRTClient) pollStats(ctx context.Context, conn srt.Conn) {
 }
 
 func (c *SRTClient) pullStats(conn srt.Conn) {
-	// Fresh Statistics each pull: we only use Accumulated + Instantaneous.
-	// Interval fields inside gosrt are ignored (they would underflow across reconnects).
 	var s srt.Statistics
 	conn.Stats(&s)
 	c.tracker.Observe(
