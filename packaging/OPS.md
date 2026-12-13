@@ -4,10 +4,14 @@
 
 ## الف) پیش‌نیاز
 
-- Raspberry Pi OS / Debian **arm64**
+- Raspberry Pi OS / Debian **arm64** (`dpkg --print-architecture`)
 - دسترسی `sudo`
 - فایل نرم‌افزار `mavlink-device-agent-<VERSION>.zip` (یا پوشهٔ Connection Package که آن zip را کنار `agent.yaml` و PEMها دارد)
 - هویت دستگاه: `agent.yaml`، `ca.pem`، `client.pem`، `client.key` (و اختیاری `video.yaml`)
+- DNS یا در lab در صورت نیاز خط `/etc/hosts` برای `mavlink.router.oracium.ir`
+- خروجی شبکه به `mavlink.router.oracium.ir:8086` (TCP؛ اگر از gateway می‌روید همان پاس‌تروی TCP)
+
+گواهی از تیم امنیت / Management برای همان `id` دریافت می‌شود. مرجع HTTP مدیریت (develop): `mavlink.oracium.ir`. بستهٔ نرم‌افزار PEM ندارد.
 
 ## ب) نصب
 
@@ -33,11 +37,12 @@ sudo /tmp/mavlink-pkg/installer/install.sh --package-dir "$PWD"
 sudo ./installer/install.sh --package-dir DIR --install all|mavlink|camera --yes
 sudo ./installer/install.sh --status
 sudo ./installer/install.sh --remove --yes
+sudo ./installer/install.sh --check
 ```
 
-اگر نصب قبلی باشد، installer جدول نسخه/id را نشان می‌دهد و فقط با `YES` (یا `--yes`) پاک‌سازی کامل و نصب مجدد می‌کند.
+اگر نصب قبلی باشد، installer جدول نسخه/`id` را نشان می‌دهد و فقط با `YES` (یا `--yes`) پاک‌سازی کامل و نصب مجدد می‌کند.
 
-بستهٔ GStreamer فقط وقتی camera انتخاب شود با `apt` نصب می‌شود (وابستگی سخت deb نیست).
+بستهٔ GStreamer فقط وقتی camera انتخاب شود با `apt` نصب می‌شود (وابستگی سخت deb نیست). اگر `unzip` / `openssl` / `python3-yaml` نباشند، installer قبل از حذف نصب قبلی آن‌ها را با apt نصب می‌کند.
 
 ## ج) مسیرها
 
@@ -47,16 +52,60 @@ sudo ./installer/install.sh --remove --yes
 
 پس از حذف کامل (`Remove everything`)، کاربر سیستم `mavlink-agent` باقی می‌ماند.
 
+`video.yaml` مشتق‌شده (در نبود فایل در بسته): bitrate 1 Mbps، SRT latency 400 ms، gop 20، queue 500 ms، پورت‌های 8890 / 8443.
+
+### SRT latency rule of thumb
+
+Set `srt.latency_ms` ≈ **2.5–4 × `srt_rtt_ms`**. Over the internet this deployment measured RTT ≈ 150 ms and 1–4 % uplink loss; `120` was too short for retransmits and the picture broke, **`400` was clean**. Higher latency adds that much picture delay.
+
 ## د) مشاهده
 
 ```text
 sudo systemctl status mavlink-device-agent mavlink-device-agent-video
 sudo journalctl -u mavlink-device-agent -u mavlink-device-agent-video -f
+sudo ./installer/install.sh --status
 ```
 
-## هـ) عیب‌یابی
+موفقیت MAVLink:
 
-- CN گواهی کلاینت باید با `agent.yaml` `id` یکی باشد
-- سریال: برای حالت‌های MAVLink دقیقاً یک دستگاه tty لازم است
+- خط `event=connected id=<id>`
+- هر حدود ۱۰ ثانیه `event=status service=agent sent=… dropped=… reconnects=…`
+- خطای TLS تکراری در journal نباشد
+
+### Status line (video)
+
+Every `status_interval` (10 s): state, fps, app bytes/s, `srt_connected`, `srt_rtt_ms`, interval loss/retrans, `srt_send_buf`, reconnects, `auth=`, `token_errors`.
+
+## هـ) عیب‌یابی uplink ویدیو
+
+| Symptom | Meaning | Action |
+|---|---|---|
+| `srt_rtt_ms` keeps rising (seconds) | Send queue building on a slow link | Lower `encoder.bitrate_bps`, restart unit |
+| `srt_interval_loss` ≈ packets sent in the interval | Almost everything needs ARQ / is dropped | Lower bitrate; check LTE/Wi-Fi |
+| `srt_send_buf` stuck in hundreds of KB | >1 s of video buffered in SRT | Lower bitrate; Phase 5 controller will automate this |
+| Grey / broken picture with moderate loss | `latency_ms` too low for RTT | Raise latency (see rule of thumb) |
+
+```bash
+sudo systemctl restart mavlink-device-agent-video
+sudo journalctl -u mavlink-device-agent-video -f
+```
+
+## و) چک‌لیست عیب‌یابی MAVLink
+
+- DNS یا `server_name` با SAN گواهی **سرور Router** یکی نیست
+- پورت `8086` بسته است یا به‌جای TCP پاس‌ترو، HTTP اشتباه زده شده
+- ساعت سیستم Pi خیلی منحرف است (TLS)
+- فایل‌های cert برای کاربر `mavlink-agent` خوانا نیستند (permission)
+- `id` با گواهی کلاینت جور نیست (CN باید با `id` یکی باشد)
+- سریال: device اشتباه، نبودن در گروه `dialout`، یا baud غلط؛ برای `link.mode: serial` دقیقاً یک دستگاه tty لازم است
+- سرویس enable است ولی cert خالی → fail در boot؛ بعد از گذاشتن cert باید `start` / `restart`
 - اگر توکن video-control 200 نباشد، نصب تمام می‌شود ولی با بلوک `NOT VERIFIED` و کد خروج 2
 - نبودن دوربین فقط هشدار است؛ سرویس در `waiting_camera` می‌ماند
+
+Unit ویدیو `SupplementaryGroups=dialout video` دارد؛ کاربر `mavlink-agent` عمداً به گروه `video` اضافه نمی‌شود تا پروسهٔ MAVLink آن گروه را نگیرد.
+
+## ز) خارج از مسئولیت این سند
+
+- ساخت deb/zip: [`README.md`](README.md)
+- CI publish: فاز ۳۴
+- صدور خودکار cert از Management API: گواهی را از تیم امنیت / Management برای همان `id` بگیر

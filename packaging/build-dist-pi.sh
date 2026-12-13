@@ -49,7 +49,7 @@ if command -v docker >/dev/null 2>&1; then
     "${IMAGE}" \
     bash -c "apt-get update -qq >/dev/null && apt-get install -y -qq zip unzip >/dev/null && \
       zip -X -r \"/out/${zip_name}\" mavlink-device-agent_${version}_arm64.deb installer/install.sh installer/VERSION && \
-      if unzip -l \"/out/${zip_name}\" | grep -E '__MACOSX|/\\._'; then exit 1; fi"
+      if unzip -Z1 \"/out/${zip_name}\" | grep -E '__MACOSX|(^|/)\\._'; then exit 1; fi"
 else
   (
     cd "${stage}"

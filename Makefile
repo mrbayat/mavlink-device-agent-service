@@ -1,8 +1,6 @@
-.PHONY: binary-arm64 deb dist-pi test vet test-runner test-installer shellcheck-installer \
-	verify-dist-pi
+.PHONY: binary-arm64 deb dist-pi test vet test-runner test-installer shellcheck-installer
 
 VERSION_FILE := $(shell tr -d '[:space:]' < VERSION)
-DIST_ZIP := dist/mavlink-device-agent-$(VERSION_FILE).zip
 INSTALL_VIDEO_TEST_IMAGE ?= debian:bookworm-slim
 
 binary-arm64:
@@ -11,7 +9,7 @@ binary-arm64:
 deb:
 	./packaging/build-deb.sh
 
-dist-pi:
+dist-pi: shellcheck-installer test-installer
 	./packaging/build-dist-pi.sh
 
 test:

@@ -170,6 +170,16 @@ EOF
 
 cat > /stubs/bin/journalctl <<'EOF'
 #!/bin/bash
+# Emit a stable status line so installer summary/status can parse event=status.
+unit=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -u) unit="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+unit="${unit%.service}"
+echo "event=status service=${unit:-unknown} sent=1 dropped=0 reconnects=0"
 exit 0
 EOF
 

@@ -61,6 +61,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL missing gstreamer elements: v4l2src\n");
             return 1;
           }
+          if (mode && strcmp(mode, "mixed_fail") == 0) {
+            fprintf(stderr, "FAIL token publish HTTP 503 (unavailable)\n");
+            fprintf(stderr, "FAIL missing gstreamer elements: v4l2src\n");
+            return 1;
+          }
           printf("OK config\nCHECK: PASS\n");
           return 0;
         }
@@ -215,6 +220,23 @@ tree_checksum() {
     -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null || true)
 }
 
+mock_unit_state() {
+  (cd /var/lib/mavlink-mock-systemd && find . -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null || true)
+}
+
+assert_active_units_unchanged() {
+  local before_active="$1"
+  local after_active
+  after_active="$(mock_unit_state)"
+  [[ "${before_active}" == "${after_active}" ]] || fail "mock unit state changed"
+}
+
+assert_not_in_video_group() {
+  if id -nG mavlink-agent 2>/dev/null | tr ' ' '\n' | grep -qx video; then
+    fail "mavlink-agent must not be in group video"
+  fi
+}
+
 # ---------- Case 1: clean × three modes ----------
 for mode in mavlink camera all; do
   dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
@@ -253,6 +275,7 @@ for mode in mavlink camera all; do
       systemctl is-enabled --quiet mavlink-device-agent-video.service || fail "video not enabled"
       ;;
   esac
+  assert_not_in_video_group
   pass "case1 clean ${mode}"
 done
 
@@ -300,6 +323,8 @@ pass "case3 replace old layout"
 
 # ---------- Case 4: decline prompt → unchanged ----------
 before="$(tree_checksum)"
+before_units="$(mock_unit_state)"
+systemctl is-active --quiet mavlink-device-agent.service || fail "case4 expects active agent"
 pkg="${WORK}/decline"
 gen_pkg_dir "${pkg}" "device-decline"
 # Need a TTY so the installer reads YES/decline (non-tty requires --yes).
@@ -310,6 +335,8 @@ set -e
 [[ "${ec}" -eq 0 ]] || fail "decline should exit 0, got ${ec}"
 after="$(tree_checksum)"
 [[ "${before}" == "${after}" ]] || fail "tree changed after decline"
+assert_active_units_unchanged "${before_units}"
+systemctl is-active --quiet mavlink-device-agent.service || fail "agent not active after decline"
 pass "case4 decline unchanged"
 
 # ---------- Case 5: preflight failures leave install running ----------
@@ -321,6 +348,7 @@ openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=other"
 mv "${pkg}/other.key" "${pkg}/client.key"
 rm -f "${pkg}/other.csr"
 before="$(tree_checksum)"
+before_units="$(mock_unit_state)"
 systemctl is-active --quiet mavlink-device-agent.service || systemctl start mavlink-device-agent.service || true
 set +e
 "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
@@ -329,12 +357,15 @@ set -e
 [[ "${ec}" -ne 0 ]] || fail "mismatch should fail"
 after="$(tree_checksum)"
 [[ "${before}" == "${after}" ]] || fail "tree changed on cert mismatch"
+assert_active_units_unchanged "${before_units}"
+systemctl is-active --quiet mavlink-device-agent.service || fail "agent not active after cert mismatch"
 # CN != id
 pkg="${WORK}/badcn"
 gen_pkg_dir "${pkg}" "device-yaml-id"
 # regenerate cert with different CN
 bash "${SRC}/packaging/test-installer/gen-certs.sh" "other-cn" "${pkg}"
 before="$(tree_checksum)"
+before_units="$(mock_unit_state)"
 set +e
 "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
 ec=$?
@@ -342,6 +373,8 @@ set -e
 [[ "${ec}" -ne 0 ]] || fail "CN mismatch should fail"
 after="$(tree_checksum)"
 [[ "${before}" == "${after}" ]] || fail "tree changed on CN mismatch"
+assert_active_units_unchanged "${before_units}"
+systemctl is-active --quiet mavlink-device-agent.service || fail "agent not active after CN mismatch"
 # corrupt zip
 pkg="${WORK}/badzip"
 gen_pkg_dir "${pkg}" "device-badzip"
@@ -350,6 +383,7 @@ echo "$(printf 'a%.0s' {1..64})" > "${pkg}/checksum.sha256"  # will fail checksu
 # fix checksum to match corrupt file so unzip fails instead
 sha256sum "${pkg}/mavlink-device-agent-0.2.0.zip" | awk '{print $1}' > "${pkg}/checksum.sha256"
 before="$(tree_checksum)"
+before_units="$(mock_unit_state)"
 set +e
 "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
 ec=$?
@@ -357,6 +391,8 @@ set -e
 [[ "${ec}" -ne 0 ]] || fail "corrupt zip should fail"
 after="$(tree_checksum)"
 [[ "${before}" == "${after}" ]] || fail "tree changed on corrupt zip"
+assert_active_units_unchanged "${before_units}"
+systemctl is-active --quiet mavlink-device-agent.service || fail "agent not active after corrupt zip"
 pass "case5 preflight failures leave install"
 
 # ---------- Case 6: db/disk mismatch ----------
@@ -396,11 +432,18 @@ pass "case8 ETXTBSY reinstall"
 pkg="${WORK}/nontty"
 gen_pkg_dir "${pkg}" "device-nontty"
 # existing install from case 8
+before="$(tree_checksum)"
+before_units="$(mock_unit_state)"
+systemctl is-active --quiet mavlink-device-agent-video.service || fail "case9 expects active video"
 set +e
 "${INSTALL}" --package-dir "${pkg}" --install mavlink </dev/null
 ec=$?
 set -e
 [[ "${ec}" -ne 0 ]] || fail "should fail without --yes when stdin closed"
+after="$(tree_checksum)"
+[[ "${before}" == "${after}" ]] || fail "tree changed on nontty decline"
+assert_active_units_unchanged "${before_units}"
+systemctl is-active --quiet mavlink-device-agent-video.service || fail "video not active after nontty"
 pass "case9 nontty no block"
 
 # ---------- Case 10: missing camera warn; token fail exit 2 ----------
@@ -472,5 +515,186 @@ unzip -Z1 "${WORK}/pkg020/mavlink-device-agent-0.2.0.zip" | grep -E '\.deb$' | g
 deb_n="$(unzip -Z1 "${WORK}/pkg020/mavlink-device-agent-0.2.0.zip" | grep -c '\.deb$' || true)"
 [[ "${deb_n}" -eq 1 ]] || fail "compat: expected one deb"
 pass "management zip layout compat"
+
+# ---------- Case 12: apt failure before removal leaves install intact ----------
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+mkdir -p /dev/serial/by-id
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+pkg="${WORK}/apt-base"
+gen_pkg_dir "${pkg}" "device-apt-base"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install camera --yes
+systemctl is-active --quiet mavlink-device-agent-video.service || fail "apt-base video not active"
+before="$(tree_checksum)"
+before_units="$(mock_unit_state)"
+mkdir -p /stubs/failapt
+cat > /stubs/failapt/apt-get <<'EOF'
+#!/bin/bash
+echo "stub apt-get failing" >&2
+exit 1
+EOF
+chmod 0755 /stubs/failapt/apt-get
+pkg="${WORK}/apt-fail"
+gen_pkg_dir "${pkg}" "device-apt-fail"
+set +e
+env -u MAVLINK_INSTALLER_SKIP_APT PATH="/stubs/failapt:/stubs/bin:${PATH}" \
+  "${INSTALL}" --package-dir "${pkg}" --install camera --yes >"${WORK}/apt-fail.out" 2>&1
+ec=$?
+set -e
+[[ "${ec}" -ne 0 ]] || fail "apt failure should fail install"
+after="$(tree_checksum)"
+[[ "${before}" == "${after}" ]] || fail "tree changed after apt failure"
+assert_active_units_unchanged "${before_units}"
+systemctl is-active --quiet mavlink-device-agent-video.service || fail "old install not active after apt fail"
+grep -q 'left untouched' "${WORK}/apt-fail.out" || fail "apt fail should say left untouched"
+pass "case12 apt failure before removal"
+
+# ---------- Case 13: mixed check failures are fatal (not exit 2) ----------
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+pkg="${WORK}/mixed"
+gen_pkg_dir "${pkg}" "device-mixed"
+set +e
+STUB_VIDEO_CHECK=mixed_fail "${INSTALL}" --package-dir "${pkg}" --install camera --yes >"${WORK}/mixed.out" 2>&1
+ec=$?
+set -e
+[[ "${ec}" -eq 1 ]] || fail "mixed_fail should exit 1 (fatal), got ${ec}"
+grep -q 'NO WORKING INSTALLATION' "${WORK}/mixed.out" || fail "mixed_fail should print no-working block"
+pass "case13 mixed check failures fatal"
+
+# ---------- Case 14: dpkg failure after removal prints no-working block ----------
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+pkg="${WORK}/dpkg-ok"
+gen_pkg_dir "${pkg}" "device-dpkg-ok"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
+pkg="${WORK}/dpkg-fail"
+gen_pkg_dir "${pkg}" "device-dpkg-fail"
+mkdir -p /stubs/faildpkg
+# Wrap real dpkg: fail only on -i
+real_dpkg="$(command -v dpkg)"
+cat > /stubs/faildpkg/dpkg <<EOF
+#!/bin/bash
+if [[ "\${1:-}" == "-i" ]]; then
+  echo "stub dpkg -i failing" >&2
+  exit 1
+fi
+exec "${real_dpkg}" "\$@"
+EOF
+chmod 0755 /stubs/faildpkg/dpkg
+set +e
+PATH="/stubs/faildpkg:/stubs/bin:${PATH}" \
+  "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes >"${WORK}/dpkg-fail.out" 2>&1
+ec=$?
+set -e
+[[ "${ec}" -ne 0 ]] || fail "dpkg -i failure should fail"
+grep -q 'NO WORKING INSTALLATION' "${WORK}/dpkg-fail.out" || fail "missing NO WORKING INSTALLATION block"
+pass "case14 failure after removal message"
+
+# ---------- Case 15: udp config without serial ----------
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+rm -f /dev/serial/by-id/* /dev/ttyACM0 /dev/ttyUSB0 2>/dev/null || true
+pkg="${WORK}/udp"
+gen_pkg_dir "${pkg}" "device-udp"
+cat > "${pkg}/agent.yaml" <<'EOF'
+router: router.example:8086
+server_name: router.example
+ca_file: /etc/mavlink-device-agent/certs/ca.pem
+cert_file: /etc/mavlink-device-agent/certs/client.pem
+key_file: /etc/mavlink-device-agent/certs/client.key
+id: device-udp
+link:
+  mode: udp
+  address: 127.0.0.1:14550
+  udp_mode: server
+identifier: 1
+EOF
+bash "${SRC}/packaging/test-installer/gen-certs.sh" "device-udp" "${pkg}"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
+grep -q 'mode: udp' /etc/mavlink-device-agent/agent.yaml || fail "udp mode rewritten away"
+grep -q '127.0.0.1:14550' /etc/mavlink-device-agent/agent.yaml || fail "udp address lost"
+assert_not_in_video_group
+pass "case15 udp without serial"
+
+# ---------- Case 16: restart without flight controller still restarts camera ----------
+mkdir -p /dev/serial/by-id
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+pkg="${WORK}/restart-both"
+gen_pkg_dir "${pkg}" "device-restart"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install all --yes
+rm -f /dev/serial/by-id/* /dev/ttyACM0 /dev/ttyUSB0 2>/dev/null || true
+before_pid="$(cat /var/lib/mavlink-mock-systemd/active/mavlink-device-agent-video.service.pid 2>/dev/null || true)"
+set +e
+printf '6\n9\n' | script -q -c "${INSTALL}" /dev/null >"${WORK}/restart.out" 2>&1
+set -e
+systemctl is-active --quiet mavlink-device-agent-video.service || fail "camera not active after restart without FC"
+after_pid="$(cat /var/lib/mavlink-mock-systemd/active/mavlink-device-agent-video.service.pid 2>/dev/null || true)"
+[[ -n "${after_pid}" ]] || fail "camera pid missing after restart"
+[[ "${before_pid}" != "${after_pid}" ]] || fail "camera was not restarted (pid unchanged)"
+pass "case16 restart camera without flight controller"
+
+# ---------- Case 17: --check changes nothing ----------
+for state in with without; do
+  dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+  rm -rf /etc/mavlink-device-agent
+  mkdir -p /dev/serial/by-id
+  touch /dev/ttyACM0
+  ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+  pkg="${WORK}/check-${state}"
+  gen_pkg_dir "${pkg}" "device-check-${state}"
+  if [[ "${state}" == "with" ]]; then
+    STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
+  fi
+  before="$(tree_checksum)"
+  before_units="$(mock_unit_state)"
+  STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --check
+  after="$(tree_checksum)"
+  [[ "${before}" == "${after}" ]] || fail "tree changed on --check (${state})"
+  assert_active_units_unchanged "${before_units}"
+done
+pass "case17 --check no changes"
+
+# ---------- Case 18: existing-install table shows both ids ----------
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+mkdir -p /dev/serial/by-id
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+pkg="${WORK}/id-old"
+gen_pkg_dir "${pkg}" "device-old-id"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
+pkg="${WORK}/id-new"
+gen_pkg_dir "${pkg}" "device-new-id"
+set +e
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes >"${WORK}/id-diff.out" 2>&1
+ec=$?
+set -e
+[[ "${ec}" -eq 0 ]] || fail "id replace install failed"
+grep -q 'installed id' "${WORK}/id-diff.out" || fail "missing installed id row"
+grep -q 'package id' "${WORK}/id-diff.out" || fail "missing package id row"
+grep -q 'id mismatch' "${WORK}/id-diff.out" || fail "missing id mismatch line"
+pass "case18 existing id table"
+
+# ---------- Case 19: mavlink-agent not in video group after any mode ----------
+for mode in mavlink camera all; do
+  dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+  rm -rf /etc/mavlink-device-agent
+  mkdir -p /dev/serial/by-id
+  touch /dev/ttyACM0
+  ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+  if [[ "${mode}" == "camera" ]]; then
+    rm -f /dev/serial/by-id/* /dev/ttyACM0 2>/dev/null || true
+  fi
+  pkg="${WORK}/nogroup-${mode}"
+  gen_pkg_dir "${pkg}" "device-nogroup-${mode}"
+  STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install "${mode}" --yes
+  assert_not_in_video_group
+done
+pass "case19 no video group membership"
 
 echo "ALL installer container tests passed" >&2

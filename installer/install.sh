@@ -55,18 +55,23 @@ GST_PACKAGES=(
 )
 
 # EXIT traps must not depend on function-locals under set -u.
+# Test-only hooks (never mentioned in user-facing errors):
+#   MAVLINK_INSTALLER_SKIP_ARCH=1  — skip dpkg architecture check
+#   MAVLINK_INSTALLER_SKIP_APT=1   — skip apt installs (host tools / GStreamer)
 ACTION=""
 ASSUME_YES=0
 PACKAGE_DIR_ARG=""
 PACKAGE_DIR=""
 INSTALL_MODE=""
 DEB_PATH=""
+DEB_VERSION=""
 INSTALL_TMPDIR=""
 CHECK_TMP_DIR=""
 REWRITE_TMP=""
 VIDEO_CHECK_OUT=""
 EXISTING_FOUND=0
 EXISTING_ROWS=()
+REMOVAL_DONE=0
 VIDEO_CONFIG_SOURCE="absent"
 VERIFY_RESULT="ok"
 UNIT_USER=""
@@ -78,6 +83,8 @@ AGENT_SERVER_NAME=""
 AGENT_CA_FILE=""
 AGENT_CERT_FILE=""
 AGENT_KEY_FILE=""
+INSTALLED_ID=""
+INSTALLED_VERSION=""
 
 c_reset="" c_info="" c_ok="" c_warn="" c_err="" c_dbg=""
 if [[ -t 2 ]]; then
@@ -127,6 +134,20 @@ log() {
 
 die() {
   log ERROR "$*"
+  if [[ "${REMOVAL_DONE}" -eq 1 ]]; then
+    cat >&2 <<EOF
+
+================================================================================
+NO WORKING INSTALLATION on this device.
+The previous package was removed, then this step failed:
+  $*
+Retry (after fixing the cause), from the package directory:
+  sudo ${SCRIPT_PATH} --package-dir <DIR> --install ${INSTALL_MODE:-all} --yes
+================================================================================
+EOF
+  elif [[ "${ACTION}" == "install" && "${EXISTING_FOUND}" -eq 1 ]]; then
+    log WARNING "existing installation was left untouched"
+  fi
   exit 1
 }
 
@@ -231,19 +252,15 @@ require_root() {
 
 require_arch() {
   if [[ "${MAVLINK_INSTALLER_SKIP_ARCH:-}" == "1" ]]; then
-    log WARNING "architecture check skipped (MAVLINK_INSTALLER_SKIP_ARCH=1)"
+    log WARNING "architecture check skipped (test hook)"
     return 0
   fi
-  local arch
-  arch="$(uname -m)"
-  case "${arch}" in
-    aarch64|arm64)
-      log INFO "architecture ${arch}"
-      ;;
-    *)
-      die "unsupported architecture ${arch} (need aarch64 or arm64); set MAVLINK_INSTALLER_SKIP_ARCH=1 to override"
-      ;;
-  esac
+  local arch=""
+  arch="$(dpkg --print-architecture 2>/dev/null || true)"
+  if [[ "${arch}" != "arm64" ]]; then
+    die "unsupported dpkg architecture '${arch:-unknown}' (need arm64)"
+  fi
+  log INFO "dpkg architecture ${arch}"
 }
 
 require_cmd() {
@@ -253,13 +270,52 @@ require_cmd() {
   fi
 }
 
+apt_install_packages() {
+  local missing=("$@")
+  if [[ ${#missing[@]} -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${MAVLINK_INSTALLER_SKIP_APT:-}" == "1" ]]; then
+    die "required packages missing (${missing[*]}) and apt skipped (test hook MAVLINK_INSTALLER_SKIP_APT=1)"
+  fi
+  require_cmd apt-get
+  log INFO "installing with apt: ${missing[*]}"
+  if ! apt-get update -qq; then
+    die "apt-get update failed while installing: ${missing[*]}"
+  fi
+  if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -- "${missing[@]}"; then
+    die "apt-get install failed: ${missing[*]}"
+  fi
+  log SUCCESS "installed with apt: ${missing[*]}"
+}
+
+ensure_host_tool_packages() {
+  local missing=()
+  if ! command -v unzip >/dev/null 2>&1; then
+    missing+=("unzip")
+  fi
+  if ! command -v openssl >/dev/null 2>&1; then
+    missing+=("openssl")
+  fi
+  if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+    missing+=("python3-yaml")
+  fi
+  if [[ ${#missing[@]} -eq 0 ]]; then
+    return 0
+  fi
+  apt_install_packages "${missing[@]}"
+}
+
 require_tools() {
   local cmd
-  for cmd in unzip sha256sum openssl awk dpkg dpkg-deb systemctl python3 id getent; do
+  for cmd in sha256sum awk dpkg dpkg-deb systemctl python3 id getent; do
     require_cmd "${cmd}"
   done
+  ensure_host_tool_packages
+  require_cmd unzip
+  require_cmd openssl
   if ! python3 -c 'import yaml' >/dev/null 2>&1; then
-    die "python3 module 'yaml' not found (install python3-yaml)"
+    die "python3 module 'yaml' not found after apt install"
   fi
 }
 
@@ -571,9 +627,9 @@ if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ident):
 PY
 }
 
-require_serial_baud() {
+agent_yaml_link_mode() {
   local path="$1"
-  python3 - "${path}" <<'PY' || die "agent.yaml link.baud check failed"
+  python3 - "${path}" <<'PY' || die "failed to read link.mode from agent.yaml"
 import sys
 import yaml
 
@@ -591,10 +647,11 @@ link = doc.get("link")
 if not isinstance(link, dict):
     print("agent.yaml: link: required mapping", file=sys.stderr)
     sys.exit(1)
-baud = link.get("baud")
-if not isinstance(baud, int) or isinstance(baud, bool) or baud <= 0:
-    print("agent.yaml: link.baud: required integer > 0", file=sys.stderr)
+mode = link.get("mode")
+if not isinstance(mode, str) or not mode.strip():
+    print("agent.yaml: link.mode: required non-empty string", file=sys.stderr)
     sys.exit(1)
+print(mode.strip())
 PY
 }
 
@@ -715,9 +772,8 @@ preflight_package() {
   require_tools
   if [[ "${ACTION}" != "check" ]]; then
     require_priv_runner
-    if mode_includes_camera; then
+    if mode_includes_camera && [[ "${MAVLINK_INSTALLER_SKIP_APT:-}" != "1" ]]; then
       require_cmd apt-get
-      require_cmd usermod
     fi
   fi
   resolve_package_dir
@@ -738,10 +794,15 @@ preflight_package() {
     require_stream_safe_id
   fi
   if [[ "${ACTION}" != "check" ]] && mode_includes_mavlink; then
-    require_serial_baud "${PACKAGE_DIR}/${AGENT_YAML}"
-    local detected=""
-    detected="$(detect_serial_device)"
-    log SUCCESS "serial device detected: ${detected}"
+    local link_mode=""
+    link_mode="$(agent_yaml_link_mode "${PACKAGE_DIR}/${AGENT_YAML}")"
+    if [[ "${link_mode}" == "serial" ]]; then
+      local detected=""
+      detected="$(detect_serial_device)"
+      log SUCCESS "serial device detected: ${detected}"
+    else
+      log INFO "link.mode=${link_mode}; skipping serial detect"
+    fi
   fi
   log SUCCESS "preflight ok"
 }
@@ -802,6 +863,7 @@ assert_deb() {
     die "deb architecture is '${arch:-unknown}', expected arm64"
   fi
   DEB_PATH="${deb}"
+  DEB_VERSION="${ver:-unknown}"
   log INFO "deb ${pkg} ${ver:-unknown} arch ${arch:-unknown}: $(basename -- "${deb}")"
 }
 
@@ -942,14 +1004,25 @@ resolve_serial_and_rewrite_agent_yaml() {
   if [[ ! -f "${yaml_path}" ]]; then
     die "agent yaml not found: ${yaml_path}"
   fi
+  local link_mode=""
+  link_mode="$(agent_yaml_link_mode "${yaml_path}")"
+  if [[ "${link_mode}" != "serial" ]]; then
+    log INFO "link.mode=${link_mode}; leaving ${yaml_path} untouched (no serial rewrite)"
+    return 0
+  fi
   log INFO "resolving serial device from OS into ${yaml_path}"
-  local detected="" baud=""
+  local detected=""
   detected="$(detect_serial_device)"
-  if ! baud="$(python3 - "${yaml_path}" <<'PY'
+
+  local dir tmp baud=""
+  dir="$(dirname -- "${yaml_path}")"
+  tmp="$(mktemp "${dir}/.agent.yaml.XXXXXX")" || die "cannot stage rewrite of ${yaml_path}"
+  REWRITE_TMP="${tmp}"
+  if ! baud="$(python3 - "${yaml_path}" "${detected}" "${tmp}" <<'PY'
 import sys
 import yaml
 
-path = sys.argv[1]
+path, device, dest = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
     with open(path, "r", encoding="utf-8") as fh:
         doc = yaml.safe_load(fh)
@@ -963,45 +1036,13 @@ link = doc.get("link")
 if not isinstance(link, dict):
     print("agent.yaml: link: required mapping", file=sys.stderr)
     sys.exit(1)
+if link.get("mode") != "serial":
+    print("agent.yaml: link.mode: expected serial for rewrite", file=sys.stderr)
+    sys.exit(1)
 baud = link.get("baud")
 if not isinstance(baud, int) or isinstance(baud, bool) or baud <= 0:
-    print("agent.yaml: link.baud: required integer > 0", file=sys.stderr)
+    print("agent.yaml: link.baud: required integer > 0 for serial", file=sys.stderr)
     sys.exit(1)
-print(baud)
-PY
-)"; then
-    die "failed to read link.baud from ${yaml_path}"
-  fi
-
-  local dir tmp
-  dir="$(dirname -- "${yaml_path}")"
-  tmp="$(mktemp "${dir}/.agent.yaml.XXXXXX")" || die "cannot stage rewrite of ${yaml_path}"
-  REWRITE_TMP="${tmp}"
-  if ! python3 - "${yaml_path}" "${detected}" "${baud}" "${tmp}" <<'PY'
-import sys
-import yaml
-
-path, device, baud_s, dest = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-try:
-    baud = int(baud_s)
-except ValueError:
-    print("agent.yaml: link.baud: required integer > 0", file=sys.stderr)
-    sys.exit(1)
-if baud <= 0:
-    print("agent.yaml: link.baud: required integer > 0", file=sys.stderr)
-    sys.exit(1)
-try:
-    with open(path, "r", encoding="utf-8") as fh:
-        doc = yaml.safe_load(fh)
-except Exception as exc:
-    print(f"agent.yaml: invalid syntax: {exc}", file=sys.stderr)
-    sys.exit(1)
-if not isinstance(doc, dict):
-    print("agent.yaml: root must be a mapping", file=sys.stderr)
-    sys.exit(1)
-link = doc.get("link")
-if not isinstance(link, dict):
-    link = {}
 link["mode"] = "serial"
 link["device"] = device
 link["baud"] = baud
@@ -1012,8 +1053,9 @@ try:
 except Exception as exc:
     print(f"agent.yaml: failed to rewrite: {exc}", file=sys.stderr)
     sys.exit(1)
+print(baud)
 PY
-  then
+)"; then
     rm -f -- "${tmp}"
     REWRITE_TMP=""
     die "failed to rewrite ${yaml_path} with detected serial device"
@@ -1055,15 +1097,45 @@ describe_unit() {
   return 0
 }
 
+read_installed_id() {
+  INSTALLED_ID="unknown"
+  if [[ ! -f "${CONFIG_PATH}" ]]; then
+    return 0
+  fi
+  local id=""
+  if id="$(python3 - "${CONFIG_PATH}" <<'PY'
+import sys
+import yaml
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh)
+except Exception:
+    sys.exit(0)
+if isinstance(doc, dict):
+    val = doc.get("id")
+    if isinstance(val, str) and val.strip():
+        print(val.strip())
+PY
+)"; then
+    if [[ -n "${id}" ]]; then
+      INSTALLED_ID="${id}"
+    fi
+  fi
+}
+
 scan_existing() {
   EXISTING_FOUND=0
   EXISTING_ROWS=()
+  INSTALLED_VERSION=""
+  INSTALLED_ID="unknown"
   local ver="" state=""
   if ver="$(dpkg-query -W -f '${Version}' "${PKG_NAME}" 2>/dev/null)"; then
+    INSTALLED_VERSION="${ver}"
     add_row "dpkg ${PKG_NAME}" "installed ${ver}" hit
   else
     add_row "dpkg ${PKG_NAME}" "absent" miss
   fi
+  read_installed_id
   if state="$(describe_unit "${AGENT_UNIT}")"; then
     add_row "unit ${AGENT_UNIT}" "${state}" hit
   else
@@ -1098,6 +1170,18 @@ scan_existing() {
 
 print_existing_table() {
   printf '\n%-62s %s\n' "COMPONENT" "STATE" >&2
+  printf '%-62s %s\n' "installed id" "${INSTALLED_ID:-unknown}" >&2
+  printf '%-62s %s\n' "installed version" "${INSTALLED_VERSION:-unknown}" >&2
+  if [[ -n "${AGENT_ID}" ]]; then
+    printf '%-62s %s\n' "package id" "${AGENT_ID}" >&2
+  fi
+  if [[ -n "${DEB_VERSION}" ]]; then
+    printf '%-62s %s\n' "package version" "${DEB_VERSION}" >&2
+  fi
+  if [[ -n "${AGENT_ID}" && "${INSTALLED_ID}" != "unknown" && "${INSTALLED_ID}" != "${AGENT_ID}" ]]; then
+    printf '%-62s %s\n' "id mismatch" "installed=${INSTALLED_ID} package=${AGENT_ID}" >&2
+    log WARNING "replacing device id ${INSTALLED_ID} with package id ${AGENT_ID}"
+  fi
   if [[ ${#EXISTING_ROWS[@]} -eq 0 ]]; then
     printf '\n' >&2
     return 0
@@ -1418,7 +1502,7 @@ pkg_installed() {
 
 ensure_gst_packages() {
   if [[ "${MAVLINK_INSTALLER_SKIP_APT:-}" == "1" ]]; then
-    log WARNING "skipping apt camera packages (MAVLINK_INSTALLER_SKIP_APT=1)"
+    log WARNING "skipping apt camera packages (test hook)"
     return 0
   fi
   log INFO "checking apt packages: ${GST_PACKAGES[*]}"
@@ -1433,25 +1517,8 @@ ensure_gst_packages() {
     log INFO "apt packages already present"
     return 0
   fi
-  log INFO "installing: ${missing[*]}"
-  if ! apt-get update -qq; then
-    die "apt-get update failed"
-  fi
-  if ! DEBIAN_FRONTEND=noninteractive apt-get install -y -- "${missing[@]}"; then
-    die "apt-get install failed: ${missing[*]}"
-  fi
+  apt_install_packages "${missing[@]}"
   log SUCCESS "gstreamer packages installed"
-}
-
-ensure_video_group() {
-  if ! id -u "${AGENT_USER}" >/dev/null 2>&1; then
-    die "user ${AGENT_USER} does not exist"
-  fi
-  if ! getent group video >/dev/null 2>&1; then
-    die "group video does not exist"
-  fi
-  usermod -aG video "${AGENT_USER}"
-  log SUCCESS "user ${AGENT_USER} is in group video"
 }
 
 enable_start() {
@@ -1616,17 +1683,30 @@ classify_video_check() {
   if [[ -n "${output}" ]]; then
     printf '%s\n' "${output}" >&2
   fi
-  if grep -q 'FAIL token' <<<"${output}"; then
+  local has_fatal=0 has_token=0 has_camera=0
+  local line
+  while IFS= read -r line; do
+    [[ -n "${line}" ]] || continue
+    case "${line}" in
+      "FAIL camera"*) has_camera=1 ;;
+      "FAIL token"*) has_token=1 ;;
+      FAIL\ *) has_fatal=1 ;;
+    esac
+  done < <(grep -E '^FAIL ' <<<"${output}" || true)
+  if [[ "${has_fatal}" -eq 1 ]]; then
+    die "video --check failed (rc=${rc})"
+  fi
+  if [[ "${has_token}" -eq 1 ]]; then
     VERIFY_RESULT="token"
     log ERROR "NOT VERIFIED"
     return 0
   fi
-  if grep -q 'FAIL camera' <<<"${output}"; then
+  if [[ "${has_camera}" -eq 1 ]]; then
     VERIFY_RESULT="camera"
     log WARNING "video --check reported FAIL camera; continuing"
     return 0
   fi
-  if [[ "${rc}" -ne 0 ]] || grep -q 'FAIL ' <<<"${output}"; then
+  if [[ "${rc}" -ne 0 ]]; then
     die "video --check failed (rc=${rc})"
   fi
   VERIFY_RESULT="ok"
@@ -1672,16 +1752,47 @@ verify_installation() {
   fi
 }
 
+unit_last_journal_line() {
+  local unit="$1"
+  local line=""
+  if ! command -v journalctl >/dev/null 2>&1; then
+    printf '%s' ""
+    return 0
+  fi
+  line="$(journalctl -u "${unit}" -n 80 --no-pager 2>/dev/null | grep 'event=status' | tail -n 1 || true)"
+  if [[ -z "${line}" ]]; then
+    line="$(journalctl -u "${unit}" -n 1 --no-pager -o cat 2>/dev/null || true)"
+  fi
+  printf '%s' "${line}"
+}
+
+print_unit_status_lines() {
+  local unit="$1"
+  local active="" enabled="" last=""
+  if ! systemctl cat "${unit}" >/dev/null 2>&1; then
+    log INFO "unit ${unit}: absent"
+    return 0
+  fi
+  active="$(systemctl is-active "${unit}" 2>/dev/null || true)"
+  enabled="$(systemctl is-enabled "${unit}" 2>/dev/null || true)"
+  log INFO "unit ${unit}: enabled=${enabled:-unknown} active=${active:-unknown}"
+  if [[ "${active}" == "active" ]]; then
+    last="$(unit_last_journal_line "${unit}")"
+    if [[ -n "${last}" ]]; then
+      log INFO "unit ${unit} last: ${last}"
+    fi
+  fi
+}
+
 print_summary() {
-  local ver="" active_agent="" active_video=""
+  local ver=""
   ver="$(dpkg-query -W -f '${Version}' "${PKG_NAME}" 2>/dev/null || true)"
-  active_agent="$(systemctl is-active "${AGENT_SERVICE}" 2>/dev/null || true)"
-  active_video="$(systemctl is-active "${VIDEO_SERVICE}" 2>/dev/null || true)"
   log INFO "install summary"
   log INFO "mode: ${INSTALL_MODE}"
   log INFO "package: ${PKG_NAME} ${ver:-unknown}"
-  log INFO "unit ${AGENT_SERVICE}: ${active_agent:-unknown}"
-  log INFO "unit ${VIDEO_SERVICE}: ${active_video:-unknown}"
+  log INFO "id: ${AGENT_ID:-unknown}"
+  print_unit_status_lines "${AGENT_UNIT}"
+  print_unit_status_lines "${VIDEO_UNIT}"
   log INFO "agent.yaml: ${CONFIG_PATH}"
   if [[ "${VIDEO_CONFIG_SOURCE}" == "absent" ]]; then
     log INFO "video.yaml: not installed"
@@ -1703,6 +1814,7 @@ do_install() {
   fi
   VERIFY_RESULT="ok"
   VIDEO_CONFIG_SOURCE="absent"
+  REMOVAL_DONE=0
   log INFO "starting install (${INSTALL_MODE})"
   preflight_package
   scan_existing
@@ -1715,17 +1827,17 @@ do_install() {
   else
     log INFO "no existing installation"
   fi
+  if mode_includes_camera; then
+    ensure_gst_packages
+  fi
   if mode_includes_mavlink; then
     resolve_serial_and_rewrite_agent_yaml "${PACKAGE_DIR}/${AGENT_YAML}"
   else
     log INFO "camera-only install; skipping serial detect"
   fi
   perform_remove
+  REMOVAL_DONE=1
   install_deb
-  if mode_includes_camera; then
-    ensure_gst_packages
-    ensure_video_group
-  fi
   install_configs
   start_chosen
   verify_installation
@@ -1738,11 +1850,20 @@ do_install() {
 
 do_status() {
   require_root
+  require_tools
   scan_existing
   print_existing_table
   if [[ "${EXISTING_FOUND}" -eq 0 ]]; then
     log INFO "not installed"
+    return 0
   fi
+  local ver="" id=""
+  ver="$(dpkg-query -W -f '${Version}' "${PKG_NAME}" 2>/dev/null || true)"
+  id="${INSTALLED_ID}"
+  log INFO "package: ${PKG_NAME} ${ver:-unknown}"
+  log INFO "id: ${id:-unknown}"
+  print_unit_status_lines "${AGENT_UNIT}"
+  print_unit_status_lines "${VIDEO_UNIT}"
 }
 
 do_logs() {
@@ -1776,32 +1897,53 @@ unit_is_selected() {
   return 1
 }
 
+restart_one_unit() {
+  local unit="$1"
+  log INFO "restarting ${unit}"
+  if ! systemctl restart "${unit}"; then
+    log ERROR "systemctl restart ${unit} failed; see: journalctl -u ${unit} -xe"
+    return 1
+  fi
+  systemctl --no-pager --full status "${unit}" | head -n 20 || true
+  return 0
+}
+
 do_restart() {
   require_root
-  local did=0
+  local did=0 failed=0
   if unit_is_selected "${AGENT_UNIT}"; then
-    if [[ ! -f "${CONFIG_PATH}" ]]; then
-      die "installed config missing: ${CONFIG_PATH}"
-    fi
-    require_tools
-    resolve_serial_and_rewrite_agent_yaml "${CONFIG_PATH}"
-    log INFO "restarting ${AGENT_SERVICE}"
-    if ! systemctl restart "${AGENT_SERVICE}"; then
-      die "systemctl restart ${AGENT_SERVICE} failed; see: journalctl -u ${AGENT_SERVICE} -xe"
-    fi
-    systemctl --no-pager --full status "${AGENT_SERVICE}" | head -n 20 || true
     did=1
+    # Subshell so a serial detect die() cannot skip the video restart below.
+    if ! (
+      if [[ ! -f "${CONFIG_PATH}" ]]; then
+        log ERROR "installed config missing: ${CONFIG_PATH}"
+        exit 1
+      fi
+      require_tools
+      local link_mode=""
+      link_mode="$(agent_yaml_link_mode "${CONFIG_PATH}")"
+      if [[ "${link_mode}" == "serial" ]]; then
+        resolve_serial_and_rewrite_agent_yaml "${CONFIG_PATH}"
+      else
+        log INFO "link.mode=${link_mode}; skipping serial re-detect for restart"
+      fi
+      restart_one_unit "${AGENT_SERVICE}"
+    ); then
+      log ERROR "agent restart failed"
+      failed=1
+    fi
   fi
   if unit_is_selected "${VIDEO_UNIT}"; then
-    log INFO "restarting ${VIDEO_SERVICE}"
-    if ! systemctl restart "${VIDEO_SERVICE}"; then
-      die "systemctl restart ${VIDEO_SERVICE} failed; see: journalctl -u ${VIDEO_SERVICE} -xe"
-    fi
-    systemctl --no-pager --full status "${VIDEO_SERVICE}" | head -n 20 || true
     did=1
+    if ! restart_one_unit "${VIDEO_SERVICE}"; then
+      failed=1
+    fi
   fi
   if [[ "${did}" -eq 0 ]]; then
     die "no enabled unit to restart"
+  fi
+  if [[ "${failed}" -eq 1 ]]; then
+    die "one or more unit restarts failed"
   fi
   log SUCCESS "restart complete"
 }
@@ -1878,6 +2020,7 @@ maybe_runtime_check() {
   if [[ -f "${VIDEO_CONFIG_PATH}" ]]; then
     cfg="${VIDEO_CONFIG_PATH}"
   elif [[ -f "${PACKAGE_DIR}/${VIDEO_YAML}" ]]; then
+    ensure_check_tmp
     cfg="$(stage_unit_readable_file "${PACKAGE_DIR}/${VIDEO_YAML}")"
   elif [[ -f "${AGENT_CA_FILE}" && -f "${AGENT_CERT_FILE}" && -f "${AGENT_KEY_FILE}" ]]; then
     ensure_check_tmp
