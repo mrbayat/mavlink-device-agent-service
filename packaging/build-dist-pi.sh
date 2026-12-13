@@ -83,9 +83,20 @@ done < <(unzip -Z1 "${zip_path}" | sort)
 [[ "${deb_count}" -eq 1 ]] || { echo "expected exactly one .deb in zip, got ${deb_count}" >&2; exit 1; }
 [[ "${has_install}" -eq 1 && "${has_ver}" -eq 1 ]] || { echo "zip missing installer files" >&2; exit 1; }
 
+# Refuse a zip whose installer is not byte-identical to the working tree.
+src_installer="installer/install.sh"
+src_hash="$(shasum -a 256 "${src_installer}" | awk '{print $1}')"
+zip_hash="$(unzip -p "${zip_path}" installer/install.sh | shasum -a 256 | awk '{print $1}')"
+if [[ "${src_hash}" != "${zip_hash}" ]]; then
+  echo "packaging: zipped installer/install.sh hash ${zip_hash} != source ${src_hash}" >&2
+  rm -f "${zip_path}"
+  exit 1
+fi
+
 size="$(wc -c < "${zip_path}" | tr -d ' ')"
 sum="$(shasum -a 256 "${zip_path}" | awk '{print $1}')"
 echo "wrote ${zip_path}"
 echo "size_bytes=${size}"
 echo "sha256=${sum}"
+echo "installer_sha256=${src_hash}"
 unzip -l "${zip_path}"

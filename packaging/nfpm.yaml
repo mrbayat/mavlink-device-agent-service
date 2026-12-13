@@ -11,10 +11,10 @@ contents:
     dst: /usr/bin/mavlink-device-agent
     file_info:
       mode: 0755
-  - src: dist/mavlink-device-agent-video
+  # Same binary (cmd/agent video subcommand); avoid shipping it twice.
+  - src: /usr/bin/mavlink-device-agent
     dst: /usr/bin/mavlink-device-agent-video
-    file_info:
-      mode: 0755
+    type: symlink
   - src: packaging/mavlink-device-agent.service
     dst: /lib/systemd/system/mavlink-device-agent.service
     file_info:

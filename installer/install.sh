@@ -139,7 +139,7 @@ die() {
 
 ================================================================================
 NO WORKING INSTALLATION on this device.
-The previous package was removed, then this step failed:
+Install was interrupted after the system was changed. Failed step:
   $*
 Retry (after fixing the cause), from the package directory:
   sudo ${SCRIPT_PATH} --package-dir <DIR> --install ${INSTALL_MODE:-all} --yes
@@ -1235,10 +1235,31 @@ remove_install_root() {
   fi
 }
 
+# Clear installer-managed files under the package-owned certs dir before dpkg
+# purge so dpkg can remove the empty directory without "not empty so not removed".
+clear_certs_dir_contents() {
+  if [[ "${CERTS_DIR}" != "/etc/mavlink-device-agent/certs" ]]; then
+    die "refusing to clear unexpected certs path ${CERTS_DIR}"
+  fi
+  if [[ ! -d "${CERTS_DIR}" ]]; then
+    return 0
+  fi
+  rm -f -- \
+    "${CERTS_DIR}/${CA_PEM}" \
+    "${CERTS_DIR}/${CLIENT_PEM}" \
+    "${CERTS_DIR}/${CLIENT_KEY}"
+  # Any other installer leftovers under the constant certs path.
+  find "${CERTS_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+}
+
 perform_remove() {
   log INFO "removing previous installation"
   stop_disable_units
   remove_legacy_video
+  clear_certs_dir_contents
+  if [[ "${VIDEO_CONFIG_PATH}" == "/etc/mavlink-device-agent/video.yaml" ]]; then
+    rm -f -- "${VIDEO_CONFIG_PATH}"
+  fi
   if dpkg-query -W "${PKG_NAME}" >/dev/null 2>&1; then
     log INFO "purging package ${PKG_NAME}"
     if ! dpkg --purge "${PKG_NAME}"; then
@@ -1818,8 +1839,8 @@ do_install() {
   log INFO "starting install (${INSTALL_MODE})"
   preflight_package
   scan_existing
-  print_existing_table
   if [[ "${EXISTING_FOUND}" -eq 1 ]]; then
+    print_existing_table
     if ! confirm_destructive "Type YES to remove the existing installation and continue:"; then
       log WARNING "install cancelled; system left untouched"
       exit 0
@@ -1835,9 +1856,13 @@ do_install() {
   else
     log INFO "camera-only install; skipping serial detect"
   fi
-  perform_remove
-  REMOVAL_DONE=1
+  if [[ "${EXISTING_FOUND}" -eq 1 ]]; then
+    perform_remove
+    REMOVAL_DONE=1
+  fi
   install_deb
+  # Package is on disk; later failures must show the no-working retry block.
+  REMOVAL_DONE=1
   install_configs
   start_chosen
   verify_installation

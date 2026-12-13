@@ -79,7 +79,6 @@ int main(int argc, char **argv) {
 }
 C
   gcc -O0 -o "${out}/dist/mavlink-device-agent" "${out}/stub.c"
-  cp -f "${out}/dist/mavlink-device-agent" "${out}/dist/mavlink-device-agent-video"
   cat > "${out}/units/mavlink-device-agent.service" <<'EOF'
 [Unit]
 Description=stub agent
@@ -129,9 +128,9 @@ contents:
   - src: ${out}/dist/mavlink-device-agent
     dst: /usr/bin/mavlink-device-agent
     file_info: { mode: 0755 }
-  - src: ${out}/dist/mavlink-device-agent-video
+  - src: /usr/bin/mavlink-device-agent
     dst: /usr/bin/mavlink-device-agent-video
-    file_info: { mode: 0755 }
+    type: symlink
   - src: ${out}/units/mavlink-device-agent.service
     dst: /lib/systemd/system/mavlink-device-agent.service
     file_info: { mode: 0644 }
@@ -155,7 +154,7 @@ scripts:
 EOF
   (cd "${out}" && VERSION="${ver}" nfpm package -f nfpm.yaml -p deb -t .)
   local deb
-  deb="$(ls "${out}"/mavlink-device-agent_${ver}_${HOST_ARCH}.deb)"
+  deb="$(ls "${out}"/mavlink-device-agent_"${ver}"_"${HOST_ARCH}".deb)"
   # Software zip always uses the Pi filename (_arm64.deb) expected by packaging docs.
   cp -f "${deb}" "${out}/stage/mavlink-device-agent_${ver}_arm64.deb"
   cp -f "${SRC}/installer/install.sh" "${out}/stage/installer/install.sh"
@@ -275,6 +274,12 @@ for mode in mavlink camera all; do
       systemctl is-enabled --quiet mavlink-device-agent-video.service || fail "video not enabled"
       ;;
   esac
+  if [[ "${mode}" == "camera" || "${mode}" == "all" ]]; then
+    [[ -L /usr/bin/mavlink-device-agent-video ]] || fail "video path must be a symlink"
+    target="$(readlink -f /usr/bin/mavlink-device-agent-video)"
+    [[ "${target}" == /usr/bin/mavlink-device-agent ]] || fail "video symlink target got=${target}"
+    [[ -x /usr/bin/mavlink-device-agent-video ]] || fail "video symlink not executable"
+  fi
   assert_not_in_video_group
   pass "case1 clean ${mode}"
 done
@@ -379,7 +384,7 @@ systemctl is-active --quiet mavlink-device-agent.service || fail "agent not acti
 pkg="${WORK}/badzip"
 gen_pkg_dir "${pkg}" "device-badzip"
 echo not-a-zip > "${pkg}/mavlink-device-agent-0.2.0.zip"
-echo "$(printf 'a%.0s' {1..64})" > "${pkg}/checksum.sha256"  # will fail checksum or unzip
+printf 'a%.0s' {1..64} > "${pkg}/checksum.sha256"  # will fail checksum or unzip
 # fix checksum to match corrupt file so unzip fails instead
 sha256sum "${pkg}/mavlink-device-agent-0.2.0.zip" | awk '{print $1}' > "${pkg}/checksum.sha256"
 before="$(tree_checksum)"
@@ -696,5 +701,52 @@ for mode in mavlink camera all; do
   assert_not_in_video_group
 done
 pass "case19 no video group membership"
+
+# ---------- Case 20: symlink binary; units start; remove clears both paths ----------
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+mkdir -p /dev/serial/by-id
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+pkg="${WORK}/symlink"
+gen_pkg_dir "${pkg}" "device-symlink"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install all --yes
+[[ -L /usr/bin/mavlink-device-agent-video ]] || fail "case20: video not symlink"
+[[ "$(readlink -f /usr/bin/mavlink-device-agent-video)" == /usr/bin/mavlink-device-agent ]] || fail "case20: bad symlink target"
+systemctl is-active --quiet mavlink-device-agent.service || fail "case20: agent not active"
+systemctl is-active --quiet mavlink-device-agent-video.service || fail "case20: video not active"
+[[ -x /usr/bin/mavlink-device-agent-video ]] || fail "case20: -x failed on symlink"
+"${INSTALL}" --remove --yes >"${WORK}/symlink-remove.out" 2>&1
+[[ ! -e /usr/bin/mavlink-device-agent ]] || fail "case20: agent bin remains"
+[[ ! -e /usr/bin/mavlink-device-agent-video ]] || fail "case20: video symlink remains"
+grep -qi 'not empty so not removed' "${WORK}/symlink-remove.out" && fail "case20: dpkg not-empty warning"
+pass "case20 symlink install and purge"
+
+# ---------- Case 21: clean-install output has no remove noise ----------
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+pkg="${WORK}/clean-noise"
+gen_pkg_dir "${pkg}" "device-clean-noise"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes >"${WORK}/clean-noise.out" 2>&1
+grep -q 'no existing installation' "${WORK}/clean-noise.out" || fail "case21: missing no existing line"
+grep -qi 'removing previous installation' "${WORK}/clean-noise.out" && fail "case21: unexpected removing line"
+grep -qi 'remove complete' "${WORK}/clean-noise.out" && fail "case21: unexpected remove complete"
+# Status on clean device after remove still prints the table
+"${INSTALL}" --remove --yes >/dev/null 2>&1
+"${INSTALL}" --status >"${WORK}/status-clean.out" 2>&1
+grep -q 'COMPONENT' "${WORK}/status-clean.out" || fail "case21: status must print table"
+pass "case21 clean install quiet"
+
+# ---------- Case 22: remove output has no dpkg certs warning ----------
+mkdir -p /dev/serial/by-id
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+pkg="${WORK}/rm-warn"
+gen_pkg_dir "${pkg}" "device-rm-warn"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install all --yes
+"${INSTALL}" --remove --yes >"${WORK}/rm-warn.out" 2>&1
+grep -qi 'not empty so not removed' "${WORK}/rm-warn.out" && fail "case22: dpkg not-empty warning present"
+grep -qi 'not removed' "${WORK}/rm-warn.out" && fail "case22: unexpected not removed"
+pass "case22 remove without dpkg warning"
 
 echo "ALL installer container tests passed" >&2
