@@ -5,6 +5,7 @@ action="${1:-}"
 if [ "$action" = "remove" ] || [ "$action" = "upgrade" ]; then
   if command -v systemctl >/dev/null 2>&1; then
     systemctl stop mavlink-device-agent.service >/dev/null 2>&1 || true
+    systemctl stop mavlink-device-agent-video.service >/dev/null 2>&1 || true
   fi
 fi
 

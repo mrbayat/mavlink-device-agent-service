@@ -1,11 +1,12 @@
 #!/bin/sh
 set -e
 
-# On purge: disable the unit. Do not delete mavlink-agent or wipe
-# /etc/mavlink-device-agent (config and certs stay unless an operator removes them).
+# On purge: disable units. Do not delete mavlink-agent or wipe
+# /etc/mavlink-device-agent (installer remove path does a full wipe).
 if [ "${1:-}" = "purge" ]; then
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable mavlink-device-agent.service >/dev/null 2>&1 || true
+    systemctl disable mavlink-device-agent-video.service >/dev/null 2>&1 || true
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
 fi

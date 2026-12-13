@@ -9,6 +9,11 @@ if getent group dialout >/dev/null 2>&1; then
   usermod -aG dialout mavlink-agent
 fi
 
+# Video group is optional; camera install path also ensures membership.
+if getent group video >/dev/null 2>&1; then
+  usermod -aG video mavlink-agent
+fi
+
 if [ -d /etc/mavlink-device-agent ]; then
   chown -R mavlink-agent:mavlink-agent /etc/mavlink-device-agent
 fi
@@ -21,6 +26,7 @@ fi
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload >/dev/null 2>&1 || true
+  # Enable agent only; never enable/start the video unit here.
   systemctl enable mavlink-device-agent.service >/dev/null 2>&1 || true
 fi
 

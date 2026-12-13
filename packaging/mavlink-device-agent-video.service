@@ -9,8 +9,7 @@ User=mavlink-agent
 Group=mavlink-agent
 # Camera access (same user model as MAVLink agent; video group for /dev/video*).
 SupplementaryGroups=dialout video
-# Staging pack installs a separate binary so the MAVLink agent path is unchanged.
-ExecStart=/usr/local/bin/mavlink-device-agent-video video --config /etc/mavlink-device-agent/video.yaml
+ExecStart=/usr/bin/mavlink-device-agent-video video --config /etc/mavlink-device-agent/video.yaml
 Restart=always
 RestartSec=2
 StandardOutput=journal

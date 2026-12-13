@@ -1,0 +1,476 @@
+#!/usr/bin/env bash
+# Runs inside Debian. Implements make test-installer cases.
+set -euo pipefail
+
+SRC=/src
+WORK=/tmp/inst-test
+fail() { printf 'TEST FAIL: %s\n' "$*" >&2; exit 1; }
+pass() { printf 'TEST PASS: %s\n' "$*" >&2; }
+
+export DEBIAN_FRONTEND=noninteractive
+export MAVLINK_INSTALLER_SKIP_ARCH=1
+export MAVLINK_INSTALLER_SKIP_APT=1
+apt-get update -qq
+apt-get install -y -qq \
+  util-linux bsdutils python3 python3-yaml ca-certificates gcc unzip zip openssl \
+  dpkg curl >/dev/null
+
+# Mock systemctl/systemd-run (container has no systemd PID 1).
+bash "${SRC}/packaging/test-installer/mock-systemd.sh"
+export PATH="/stubs/bin:${PATH}"
+HOST_ARCH="$(dpkg --print-architecture)"
+case "${HOST_ARCH}" in
+  amd64) NFPM_DEB=nfpm_2.41.3_amd64.deb ;;
+  arm64) NFPM_DEB=nfpm_2.41.3_arm64.deb ;;
+  *) fail "unsupported dpkg arch ${HOST_ARCH}" ;;
+esac
+curl -fsSL -o /tmp/nfpm.deb \
+  "https://github.com/goreleaser/nfpm/releases/download/v2.41.3/${NFPM_DEB}"
+dpkg -i /tmp/nfpm.deb
+rm -f /tmp/nfpm.deb
+command -v nfpm >/dev/null
+
+rm -rf "${WORK}"
+mkdir -p "${WORK}"
+
+# --- build stub package ---
+build_stub() {
+  local out="$1" ver="$2"
+  mkdir -p "${out}/dist" "${out}/units" "${out}/stage/installer"
+  cat > "${out}/stub.c" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  int i, j;
+  for (i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "video") == 0) {
+      for (j = i + 1; j < argc; j++) {
+        if (strcmp(argv[j], "--check") == 0) {
+          const char *mode = getenv("STUB_VIDEO_CHECK");
+          if (mode && strcmp(mode, "camera_fail") == 0) {
+            fprintf(stderr, "FAIL camera: no device\n");
+            return 1;
+          }
+          if (mode && strcmp(mode, "token_fail") == 0) {
+            fprintf(stderr, "FAIL token publish HTTP 503 (unavailable)\n");
+            return 1;
+          }
+          if (mode && strcmp(mode, "gst_fail") == 0) {
+            fprintf(stderr, "FAIL missing gstreamer elements: v4l2src\n");
+            return 1;
+          }
+          printf("OK config\nCHECK: PASS\n");
+          return 0;
+        }
+      }
+      printf("stub: video start ok\n");
+      for (;;) pause();
+    }
+  }
+  printf("stub: agent start ok\n");
+  for (;;) pause();
+}
+C
+  gcc -O0 -o "${out}/dist/mavlink-device-agent" "${out}/stub.c"
+  cp -f "${out}/dist/mavlink-device-agent" "${out}/dist/mavlink-device-agent-video"
+  cat > "${out}/units/mavlink-device-agent.service" <<'EOF'
+[Unit]
+Description=stub agent
+[Service]
+Type=simple
+User=mavlink-agent
+Group=mavlink-agent
+SupplementaryGroups=dialout
+ExecStart=/usr/bin/mavlink-device-agent --config /etc/mavlink-device-agent/agent.yaml
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat > "${out}/units/mavlink-device-agent-video.service" <<'EOF'
+[Unit]
+Description=stub video
+[Service]
+Type=simple
+User=mavlink-agent
+Group=mavlink-agent
+SupplementaryGroups=dialout video
+ExecStart=/usr/bin/mavlink-device-agent-video video --config /etc/mavlink-device-agent/video.yaml
+Restart=always
+RuntimeDirectory=mavlink-device-agent-video
+RuntimeDirectoryMode=0700
+Nice=10
+CPUQuota=150%
+MemoryMax=256M
+[Install]
+WantedBy=multi-user.target
+EOF
+  cp "${SRC}/packaging/agent.yaml.example" "${out}/agent.yaml.example"
+  cp "${SRC}/packaging/scripts/postinst" "${out}/postinst"
+  cp "${SRC}/packaging/scripts/prerm" "${out}/prerm"
+  cp "${SRC}/packaging/scripts/postrm" "${out}/postrm"
+  chmod 0755 "${out}/postinst" "${out}/prerm" "${out}/postrm"
+  cat > "${out}/nfpm.yaml" <<EOF
+name: mavlink-device-agent
+arch: ${HOST_ARCH}
+platform: linux
+version: ${ver}
+section: net
+priority: optional
+maintainer: test <test@test>
+description: stub
+contents:
+  - src: ${out}/dist/mavlink-device-agent
+    dst: /usr/bin/mavlink-device-agent
+    file_info: { mode: 0755 }
+  - src: ${out}/dist/mavlink-device-agent-video
+    dst: /usr/bin/mavlink-device-agent-video
+    file_info: { mode: 0755 }
+  - src: ${out}/units/mavlink-device-agent.service
+    dst: /lib/systemd/system/mavlink-device-agent.service
+    file_info: { mode: 0644 }
+  - src: ${out}/units/mavlink-device-agent-video.service
+    dst: /lib/systemd/system/mavlink-device-agent-video.service
+    file_info: { mode: 0644 }
+  - src: ${out}/agent.yaml.example
+    dst: /usr/share/mavlink-device-agent/agent.yaml.example
+    file_info: { mode: 0644 }
+  - src: ${out}/agent.yaml.example
+    dst: /etc/mavlink-device-agent/agent.yaml
+    type: config|noreplace
+    file_info: { mode: 0640 }
+  - dst: /etc/mavlink-device-agent/certs
+    type: dir
+    file_info: { mode: 0750 }
+scripts:
+  postinstall: ${out}/postinst
+  preremove: ${out}/prerm
+  postremove: ${out}/postrm
+EOF
+  (cd "${out}" && VERSION="${ver}" nfpm package -f nfpm.yaml -p deb -t .)
+  local deb
+  deb="$(ls "${out}"/mavlink-device-agent_${ver}_${HOST_ARCH}.deb)"
+  # Software zip always uses the Pi filename (_arm64.deb) expected by packaging docs.
+  cp -f "${deb}" "${out}/stage/mavlink-device-agent_${ver}_arm64.deb"
+  cp -f "${SRC}/installer/install.sh" "${out}/stage/installer/install.sh"
+  chmod 0755 "${out}/stage/installer/install.sh"
+  printf '%s\n' "${ver}" > "${out}/stage/installer/VERSION"
+  (cd "${out}/stage" && zip -X -r "${out}/mavlink-device-agent-${ver}.zip" \
+    "mavlink-device-agent_${ver}_arm64.deb" installer/install.sh installer/VERSION)
+  sha256sum "${out}/mavlink-device-agent-${ver}.zip" | awk '{print $1}' > "${out}/checksum.sha256"
+}
+
+gen_pkg_dir() {
+  local dest="$1" cn="$2"
+  mkdir -p "${dest}"
+  bash "${SRC}/packaging/test-installer/gen-certs.sh" "${cn}" "${dest}"
+  cat > "${dest}/agent.yaml" <<EOF
+router: router.example:8086
+server_name: router.example
+ca_file: /etc/mavlink-device-agent/certs/ca.pem
+cert_file: /etc/mavlink-device-agent/certs/client.pem
+key_file: /etc/mavlink-device-agent/certs/client.key
+id: ${cn}
+link:
+  mode: serial
+  device: /dev/ttyACM0
+  baud: 115200
+identifier: 1
+EOF
+  cp -f "${WORK}/pkg020/mavlink-device-agent-0.2.0.zip" "${dest}/"
+  cp -f "${WORK}/pkg020/checksum.sha256" "${dest}/"
+}
+
+# Fake serial device for mavlink modes
+mkdir -p /dev/serial/by-id
+rm -f /dev/ttyACM0
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+
+# Groups
+groupadd -f dialout
+groupadd -f video
+
+build_stub "${WORK}/pkg020" "0.2.0"
+build_stub "${WORK}/pkg011" "0.1.1"
+
+INSTALL="${WORK}/install.sh"
+cp -f "${SRC}/installer/install.sh" "${INSTALL}"
+chmod 0755 "${INSTALL}"
+
+assert_owner_mode() {
+  local f="$1" want_owner="$2" want_mode="$3"
+  local got
+  got="$(stat -c '%U:%G %a' "${f}")"
+  [[ "${got}" == "${want_owner} ${want_mode}" ]] || fail "$f owner/mode got=${got} want=${want_owner} ${want_mode}"
+}
+
+tree_checksum() {
+  (cd / && find etc/mavlink-device-agent usr/bin/mavlink-device-agent \
+    usr/bin/mavlink-device-agent-video usr/local/bin/mavlink-device-agent-video \
+    lib/systemd/system/mavlink-device-agent.service \
+    lib/systemd/system/mavlink-device-agent-video.service \
+    etc/systemd/system/mavlink-device-agent-video.service \
+    -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null || true)
+}
+
+# ---------- Case 1: clean × three modes ----------
+for mode in mavlink camera all; do
+  dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+  rm -rf /etc/mavlink-device-agent /usr/local/bin/mavlink-device-agent-video
+  rm -f /etc/systemd/system/mavlink-device-agent-video.service
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  pkg="${WORK}/clean-${mode}"
+  gen_pkg_dir "${pkg}" "device-clean-${mode}"
+  # camera-only: no serial needed — remove serial devices mid-flight for camera
+  if [[ "${mode}" == "camera" ]]; then
+    rm -f /dev/serial/by-id/usb-TEST-if00 /dev/ttyACM0
+  else
+    touch /dev/ttyACM0
+    ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+  fi
+  STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install "${mode}" --yes
+  assert_owner_mode /etc/mavlink-device-agent/agent.yaml root:mavlink-agent 640
+  assert_owner_mode /etc/mavlink-device-agent/certs/client.key root:mavlink-agent 640
+  case "${mode}" in
+    mavlink)
+      systemctl is-enabled --quiet mavlink-device-agent.service || fail "agent not enabled"
+      if systemctl is-enabled --quiet mavlink-device-agent-video.service 2>/dev/null; then
+        fail "video should not be enabled"
+      fi
+      [[ ! -f /etc/mavlink-device-agent/video.yaml ]] || fail "video.yaml should not exist for mavlink-only"
+      ;;
+    camera)
+      systemctl is-enabled --quiet mavlink-device-agent-video.service || fail "video not enabled"
+      if systemctl is-enabled --quiet mavlink-device-agent.service 2>/dev/null; then
+        fail "agent must not be enabled for camera-only"
+      fi
+      [[ -f /etc/mavlink-device-agent/video.yaml ]] || fail "video.yaml missing"
+      ;;
+    all)
+      systemctl is-enabled --quiet mavlink-device-agent.service || fail "agent not enabled"
+      systemctl is-enabled --quiet mavlink-device-agent-video.service || fail "video not enabled"
+      ;;
+  esac
+  pass "case1 clean ${mode}"
+done
+
+# ---------- Case 2: camera-only no serial (already covered); reinforce ----------
+rm -f /dev/serial/by-id/* /dev/ttyACM0 /dev/ttyUSB0 2>/dev/null || true
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+pkg="${WORK}/cam-noserial"
+gen_pkg_dir "${pkg}" "device-cam-only"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install camera --yes
+! systemctl is-enabled --quiet mavlink-device-agent.service || fail "agent enabled on camera-only"
+pass "case2 camera-only without serial"
+
+# ---------- Case 3: replace old layout after YES ----------
+# Restore serial device (removed by camera-only cases).
+mkdir -p /dev/serial/by-id
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+# Install old 0.1.1 stub deb
+dpkg -i "${WORK}/pkg011/mavlink-device-agent_0.1.1_${HOST_ARCH}.deb"
+mkdir -p /etc/mavlink-device-agent/certs /usr/local/bin /etc/systemd/system
+echo old > /usr/local/bin/mavlink-device-agent-video
+chmod 0755 /usr/local/bin/mavlink-device-agent-video
+cat > /etc/systemd/system/mavlink-device-agent-video.service <<'EOF'
+[Service]
+ExecStart=/usr/local/bin/mavlink-device-agent-video video --config /etc/mavlink-device-agent/video.yaml
+User=mavlink-agent
+EOF
+systemctl daemon-reload
+# Make legacy binary "running" via background sleep holding it open is hard; use a long-running stub copy
+cp /usr/bin/mavlink-device-agent-video /usr/local/bin/mavlink-device-agent-video
+/usr/local/bin/mavlink-device-agent-video video &
+LEGACY_PID=$!
+sleep 0.2
+pkg="${WORK}/replace"
+gen_pkg_dir "${pkg}" "device-replace"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install all --yes
+kill "${LEGACY_PID}" 2>/dev/null || true
+[[ ! -e /usr/local/bin/mavlink-device-agent-video ]] || fail "legacy bin remains"
+[[ ! -e /etc/systemd/system/mavlink-device-agent-video.service ]] || fail "legacy unit remains"
+[[ -x /usr/bin/mavlink-device-agent-video ]] || fail "new video bin missing"
+pass "case3 replace old layout"
+
+# ---------- Case 4: decline prompt → unchanged ----------
+before="$(tree_checksum)"
+pkg="${WORK}/decline"
+gen_pkg_dir "${pkg}" "device-decline"
+# Need a TTY so the installer reads YES/decline (non-tty requires --yes).
+set +e
+printf 'no\n' | script -q -c "${INSTALL} --package-dir ${pkg} --install mavlink" /dev/null
+ec=$?
+set -e
+[[ "${ec}" -eq 0 ]] || fail "decline should exit 0, got ${ec}"
+after="$(tree_checksum)"
+[[ "${before}" == "${after}" ]] || fail "tree changed after decline"
+pass "case4 decline unchanged"
+
+# ---------- Case 5: preflight failures leave install running ----------
+# cert/key mismatch
+pkg="${WORK}/badcert"
+gen_pkg_dir "${pkg}" "device-badcert"
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=other" \
+  -keyout "${pkg}/other.key" -out "${pkg}/other.csr" >/dev/null 2>&1
+mv "${pkg}/other.key" "${pkg}/client.key"
+rm -f "${pkg}/other.csr"
+before="$(tree_checksum)"
+systemctl is-active --quiet mavlink-device-agent.service || systemctl start mavlink-device-agent.service || true
+set +e
+"${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
+ec=$?
+set -e
+[[ "${ec}" -ne 0 ]] || fail "mismatch should fail"
+after="$(tree_checksum)"
+[[ "${before}" == "${after}" ]] || fail "tree changed on cert mismatch"
+# CN != id
+pkg="${WORK}/badcn"
+gen_pkg_dir "${pkg}" "device-yaml-id"
+# regenerate cert with different CN
+bash "${SRC}/packaging/test-installer/gen-certs.sh" "other-cn" "${pkg}"
+before="$(tree_checksum)"
+set +e
+"${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
+ec=$?
+set -e
+[[ "${ec}" -ne 0 ]] || fail "CN mismatch should fail"
+after="$(tree_checksum)"
+[[ "${before}" == "${after}" ]] || fail "tree changed on CN mismatch"
+# corrupt zip
+pkg="${WORK}/badzip"
+gen_pkg_dir "${pkg}" "device-badzip"
+echo not-a-zip > "${pkg}/mavlink-device-agent-0.2.0.zip"
+echo "$(printf 'a%.0s' {1..64})" > "${pkg}/checksum.sha256"  # will fail checksum or unzip
+# fix checksum to match corrupt file so unzip fails instead
+sha256sum "${pkg}/mavlink-device-agent-0.2.0.zip" | awk '{print $1}' > "${pkg}/checksum.sha256"
+before="$(tree_checksum)"
+set +e
+"${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
+ec=$?
+set -e
+[[ "${ec}" -ne 0 ]] || fail "corrupt zip should fail"
+after="$(tree_checksum)"
+[[ "${before}" == "${after}" ]] || fail "tree changed on corrupt zip"
+pass "case5 preflight failures leave install"
+
+# ---------- Case 6: db/disk mismatch ----------
+rm -f /lib/systemd/system/mavlink-device-agent.service \
+  /lib/systemd/system/mavlink-device-agent-video.service
+systemctl daemon-reload || true
+"${INSTALL}" --remove --yes
+pass "case6 remove with missing unit files"
+pkg="${WORK}/mismatch-reinstall"
+gen_pkg_dir "${pkg}" "device-mismatch"
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes
+pass "case6 reinstall after mismatch"
+
+# ---------- Case 7: remove everything + idempotent ----------
+"${INSTALL}" --remove --yes
+[[ ! -e /etc/mavlink-device-agent ]] || fail "INSTALL_ROOT remains"
+[[ ! -e /usr/bin/mavlink-device-agent ]] || fail "agent bin remains"
+"${INSTALL}" --remove --yes
+pass "case7 remove idempotent"
+
+# ---------- Case 8: reinstall while video binary executing ----------
+pkg="${WORK}/busy"
+gen_pkg_dir "${pkg}" "device-busy"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install camera --yes
+/usr/bin/mavlink-device-agent-video video &
+BUSY_PID=$!
+sleep 0.2
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install camera --yes
+kill "${BUSY_PID}" 2>/dev/null || true
+wait "${BUSY_PID}" 2>/dev/null || true
+[[ -x /usr/bin/mavlink-device-agent-video ]] || fail "video bin missing after busy reinstall"
+pass "case8 ETXTBSY reinstall"
+
+# ---------- Case 9: stdin closed never blocks ----------
+pkg="${WORK}/nontty"
+gen_pkg_dir "${pkg}" "device-nontty"
+# existing install from case 8
+set +e
+"${INSTALL}" --package-dir "${pkg}" --install mavlink </dev/null
+ec=$?
+set -e
+[[ "${ec}" -ne 0 ]] || fail "should fail without --yes when stdin closed"
+pass "case9 nontty no block"
+
+# ---------- Case 10: missing camera warn; token fail exit 2 ----------
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+pkg="${WORK}/nocam"
+gen_pkg_dir "${pkg}" "device-nocam"
+set +e
+STUB_VIDEO_CHECK=camera_fail "${INSTALL}" --package-dir "${pkg}" --install camera --yes
+ec=$?
+set -e
+[[ "${ec}" -eq 0 ]] || fail "camera_fail should warn and succeed (exit 0), got ${ec}"
+pass "case10 camera warning"
+
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+pkg="${WORK}/notoken"
+gen_pkg_dir "${pkg}" "device-notoken"
+set +e
+STUB_VIDEO_CHECK=token_fail "${INSTALL}" --package-dir "${pkg}" --install camera --yes >"${WORK}/token.out" 2>&1
+ec=$?
+set -e
+[[ "${ec}" -eq 2 ]] || fail "token_fail should exit 2, got ${ec}"
+grep -q 'NOT VERIFIED' "${WORK}/token.out" || fail "missing NOT VERIFIED block"
+pass "case10 token NOT VERIFIED"
+
+# ---------- Case 11: derived vs supplied video.yaml ----------
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+pkg="${WORK}/derived"
+gen_pkg_dir "${pkg}" "device-derived"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install camera --yes
+grep -q 'bitrate_bps: 1000000' /etc/mavlink-device-agent/video.yaml || fail "derived bitrate"
+grep -q 'latency_ms: 400' /etc/mavlink-device-agent/video.yaml || fail "derived latency"
+grep -q 'TRANSITIONAL' /etc/mavlink-device-agent/video.yaml || fail "derived marker"
+pass "case11 derived video.yaml"
+
+dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
+rm -rf /etc/mavlink-device-agent
+pkg="${WORK}/supplied"
+gen_pkg_dir "${pkg}" "device-supplied"
+cat > "${pkg}/video.yaml" <<'EOF'
+# supplied
+video:
+  enabled: true
+  camera: { device: auto, width: 640, height: 480, fps: 15 }
+  encoder: { bitrate_bps: 424242, gop: 10 }
+  srt: { address: "h:1", streamid: "publish:dm/device-supplied/cam0", latency_ms: 100, peer_idle_timeout: 5s, passphrase: "", queue_ms: 500 }
+  auth:
+    mode: token
+    token_url: "https://h:8443/v1/token"
+    server_name: h
+    ca_file: /etc/mavlink-device-agent/certs/ca.pem
+    cert_file: /etc/mavlink-device-agent/certs/client.pem
+    key_file: /etc/mavlink-device-agent/certs/client.key
+    timeout: 5s
+  stall_timeout: 3s
+  startup_timeout: 10s
+  status_interval: 10s
+EOF
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install camera --yes
+grep -q 'bitrate_bps: 424242' /etc/mavlink-device-agent/video.yaml || fail "supplied yaml not used"
+grep -q 'supplied' /etc/mavlink-device-agent/video.yaml || fail "supplied marker missing"
+pass "case11 supplied video.yaml"
+
+# ---------- Management-compat: zip has one top-level .deb ----------
+unzip -Z1 "${WORK}/pkg020/mavlink-device-agent-0.2.0.zip" | grep -E '\.deb$' | grep -v '/' >/dev/null \
+  || fail "compat: top-level deb missing"
+deb_n="$(unzip -Z1 "${WORK}/pkg020/mavlink-device-agent-0.2.0.zip" | grep -c '\.deb$' || true)"
+[[ "${deb_n}" -eq 1 ]] || fail "compat: expected one deb"
+pass "management zip layout compat"
+
+echo "ALL installer container tests passed" >&2

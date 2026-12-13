@@ -1,97 +1,62 @@
-# عملیات Agent روی Raspberry Pi
+# عملیات Agent + Video روی Raspberry Pi
 
-از دریافت `.deb` تا سبز شدن تونل. ساخت بسته در [`README.md`](README.md) است. صدور خودکار گواهی از Management API در این سند نیست.
+یک بستهٔ نرم‌افزار و یک installer. ساخت: [`README.md`](README.md).
 
 ## الف) پیش‌نیاز
 
 - Raspberry Pi OS / Debian **arm64**
 - دسترسی `sudo`
-- فایل `mavlink-device-agent_<VERSION>_arm64.deb`
-- بستهٔ گواهی **همان دستگاه** و مقدار `id` (مثلاً `device-a`)
-- DNS یا در lab در صورت نیاز خط `/etc/hosts` برای `mavlink.router.oracium.ir`
-- خروجی شبکه به `mavlink.router.oracium.ir:8086` (TCP؛ اگر از gateway می‌روید همان پاس‌تروی TCP)
+- فایل نرم‌افزار `mavlink-device-agent-<VERSION>.zip` (یا پوشهٔ Connection Package که آن zip را کنار `agent.yaml` و PEMها دارد)
+- هویت دستگاه: `agent.yaml`، `ca.pem`، `client.pem`، `client.key` (و اختیاری `video.yaml`)
 
-گواهی از تیم امنیت / Management برای همان `id` دریافت می‌شود. مرجع HTTP مدیریت (develop): `mavlink.oracium.ir`. بستهٔ نرم‌افزار PEM ندارد.
+## ب) نصب
 
-## ب) نصب نرم‌افزار
-
-deb را روی Pi کپی کن، سپس:
+در پوشه‌ای که هویت + zip را دارد:
 
 ```text
-sudo dpkg -i mavlink-device-agent_<VERSION>_arm64.deb
+unzip mavlink-device-agent-<VERSION>.zip -d /tmp/mavlink-pkg
+sudo /tmp/mavlink-pkg/installer/install.sh --package-dir "$PWD"
 ```
 
-`postinst` کاربر `mavlink-agent` را می‌سازد و سرویس را `enable` می‌کند؛ **`start` نمی‌کند.**
+منو:
 
-## ج) نصب هویت
+1. Install MAVLink + camera  
+2. Install MAVLink only  
+3. Install camera only  
+4. Status / 5 Logs / 6 Restart / 7 Stop  
+8. Remove everything  
+9. Exit  
 
-قالب tar: [`device-bundle.example/README.md`](device-bundle.example/README.md)
+غیرتعاملی:
 
 ```text
-sudo tar -C /etc/mavlink-device-agent/certs -xzf device-<id>-certs.tar.gz
-sudo chown -R mavlink-agent:mavlink-agent /etc/mavlink-device-agent/certs
-sudo chmod 0750 /etc/mavlink-device-agent/certs
-sudo chmod 0640 /etc/mavlink-device-agent/certs/*
+sudo ./installer/install.sh --package-dir DIR --install all|mavlink|camera --yes
+sudo ./installer/install.sh --status
+sudo ./installer/install.sh --remove --yes
 ```
 
-یا:
+اگر نصب قبلی باشد، installer جدول نسخه/id را نشان می‌دهد و فقط با `YES` (یا `--yes`) پاک‌سازی کامل و نصب مجدد می‌کند.
+
+بستهٔ GStreamer فقط وقتی camera انتخاب شود با `apt` نصب می‌شود (وابستگی سخت deb نیست).
+
+## ج) مسیرها
+
+- باینری‌ها: `/usr/bin/mavlink-device-agent`, `/usr/bin/mavlink-device-agent-video`
+- کانفیگ/گواهی: `/etc/mavlink-device-agent/`
+- unitها: `/lib/systemd/system/mavlink-device-agent*.service`
+
+پس از حذف کامل (`Remove everything`)، کاربر سیستم `mavlink-agent` باقی می‌ماند.
+
+## د) مشاهده
 
 ```text
-sudo ./packaging/scripts/install-device-certs.sh device-<id>-certs.tar.gz
+sudo systemctl status mavlink-device-agent mavlink-device-agent-video
+sudo journalctl -u mavlink-device-agent -u mavlink-device-agent-video -f
 ```
 
-مسیرهای قفل‌شده: `ca.pem`، `client.pem`، `client.key` زیر `/etc/mavlink-device-agent/certs/`.
+## هـ) عیب‌یابی
 
-## د) کانفیگ
-
-ویرایش `/etc/mavlink-device-agent/agent.yaml`:
-
-- `id` مطابق هویت Management و گواهی کلاینت
-- develop مگر محیط دیگری اعلام شود:
-  - `router: mavlink.router.oracium.ir:8086`
-  - `server_name: mavlink.router.oracium.ir`
-- `link`: UDP پیش‌فرض (`127.0.0.1:14550`) یا serial؛ برای سریال مثلاً `/dev/ttyUSB0` و baud `57600`. کاربر سرویس از قبل در گروه `dialout` است (اگر آن گروه روی سیستم باشد).
-
-## هـ) اجرا و مشاهده
-
-```text
-sudo systemctl start mavlink-device-agent
-sudo systemctl status mavlink-device-agent
-sudo journalctl -u mavlink-device-agent -f
-```
-
-موفقیت:
-
-- خط `event=connected id=<id>`
-- هر حدود ۱۰ ثانیه `event=status service=agent sent=… dropped=… reconnects=…`
-- خطای TLS تکراری در journal نباشد
-
-سرویس را دستی `start` کن؛ `enable` از نصب کافی است و بدون cert در boot fail می‌شود.
-
-## و) آپدیت نرم‌افزار
-
-```text
-sudo dpkg -i mavlink-device-agent_<NEWVERSION>_arm64.deb
-```
-
-`agent.yaml` و certها دست نمی‌خورند (`noreplace`). در صورت نیاز:
-
-```text
-sudo systemctl restart mavlink-device-agent
-```
-
-## ز) چک‌لیست عیب‌یابی
-
-- DNS یا `server_name` با SAN گواهی **سرور Router** یکی نیست
-- پورت `8086` بسته است یا به‌جای TCP پاس‌ترو، HTTP اشتباه زده شده
-- ساعت سیستم Pi خیلی منحرف است (TLS)
-- فایل‌های cert برای کاربر `mavlink-agent` خوانا نیستند (permission)
-- `id` با گواهی کلاینت جور نیست
-- سریال: device اشتباه، نبودن در گروه `dialout`، یا baud غلط
-- سرویس enable است ولی cert خالی → fail در boot؛ بعد از گذاشتن cert باید `start` / `restart`
-
-## ح) خارج از مسئولیت این سند
-
-- ساخت deb: [`README.md`](README.md)
-- CI publish: فاز ۳۴
-- صدور خودکار cert از Management API: گواهی را از تیم امنیت / Management برای همان `id` بگیر
+- CN گواهی کلاینت باید با `agent.yaml` `id` یکی باشد
+- سریال: برای حالت‌های MAVLink دقیقاً یک دستگاه tty لازم است
+- اگر توکن video-control 200 نباشد، نصب تمام می‌شود ولی با بلوک `NOT VERIFIED` و کد خروج 2
+- نبودن دوربین فقط هشدار است؛ سرویس در `waiting_camera` می‌ماند

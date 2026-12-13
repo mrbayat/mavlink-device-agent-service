@@ -5,14 +5,22 @@ version: ${VERSION}
 section: net
 priority: optional
 maintainer: Oracium <dev@oracium.ir>
-description: Forwards local MAVLink frames to the device router over mTLS.
+description: Forwards local MAVLink frames to the device router over mTLS; optional SRT video publish.
 contents:
   - src: dist/mavlink-device-agent
     dst: /usr/bin/mavlink-device-agent
     file_info:
       mode: 0755
+  - src: dist/mavlink-device-agent-video
+    dst: /usr/bin/mavlink-device-agent-video
+    file_info:
+      mode: 0755
   - src: packaging/mavlink-device-agent.service
     dst: /lib/systemd/system/mavlink-device-agent.service
+    file_info:
+      mode: 0644
+  - src: packaging/mavlink-device-agent-video.service
+    dst: /lib/systemd/system/mavlink-device-agent-video.service
     file_info:
       mode: 0644
   - src: packaging/agent.yaml.example
@@ -24,6 +32,10 @@ contents:
     type: config|noreplace
     file_info:
       mode: 0640
+  - src: packaging/video.yaml.example
+    dst: /usr/share/mavlink-device-agent/video.yaml.example
+    file_info:
+      mode: 0644
   - dst: /etc/mavlink-device-agent/certs
     type: dir
     file_info:
