@@ -661,6 +661,72 @@ func TestSerialReopensAfterLinkError(t *testing.T) {
 	}
 }
 
+// The flight controller may be powered after the Pi. The agent must not exit:
+// it keeps the Router session and starts forwarding once the device appears.
+func TestSerialMissingAtStartIsOpenedLater(t *testing.T) {
+	e := setupEnv(t, idRec{"device-a", mtls.RoleDMLink}, idRec{"gcs-a", mtls.RoleGCS})
+	r := e.startRouter(t, [][2]string{{"device-a", "gcs-a"}})
+	gcs := dialGCS(t, r, e, "gcs-a")
+
+	link, toAgent, _ := newPipes()
+	plugged := make(chan struct{})
+	opened := make(chan struct{})
+	logs := &lockedBuffer{}
+
+	cfg := e.agentFile(r.Addr().String())
+	cfg.Link = LinkConfig{Mode: modeSerial, Device: "/dev/fake", Baud: 115200}
+	startAgent(t, cfg, e.deviceTLS("device-a"), WithLog(logs), WithSleeper(func(time.Duration) { time.Sleep(time.Millisecond) }),
+		WithSerialOpen(func(string, int) (io.ReadWriteCloser, error) {
+			select {
+			case <-plugged:
+				close(opened)
+				return link, nil
+			default:
+				return nil, errors.New("no such file or directory")
+			}
+		}))
+
+	waitRouter(t, r, "device-a")
+	sid := openOK(t, gcs, "device-a")
+	deadline := time.Now().Add(2 * time.Second)
+	for !bytes.Contains([]byte(logs.String()), []byte("event=link_open_failed")) {
+		if time.Now().After(deadline) {
+			t.Fatalf("log missing link_open_failed:\n%s", logs.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	close(plugged)
+	<-opened
+	frame := heartbeat(t)
+	if _, err := toAgent.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	if got := gcs.read(t).(tunnel.Data); got.Session != sid || !bytes.Equal(got.Payload, frame) {
+		t.Fatalf("late link = %#v", got)
+	}
+	if !bytes.Contains([]byte(logs.String()), []byte("event=link_opened")) {
+		t.Fatalf("log missing link_opened:\n%s", logs.String())
+	}
+}
+
+// A UDP link that cannot be opened is a configuration problem and stays fatal.
+func TestUDPOpenFailureStaysFatal(t *testing.T) {
+	busy, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+
+	cfg := File{ID: "device-a", Router: "127.0.0.1:1"}
+	cfg.Link = LinkConfig{Mode: modeUDP, UDPMode: udpServer, Address: busy.LocalAddr().String()}
+	a := New(cfg, &tls.Config{MinVersion: tls.VersionTLS12})
+	if err := a.Start(); err == nil {
+		_ = a.Close()
+		t.Fatal("Start succeeded on a busy UDP address")
+	}
+}
+
 func TestBackoffSequenceUsesSleeper(t *testing.T) {
 	var mu sync.Mutex
 	var got []time.Duration

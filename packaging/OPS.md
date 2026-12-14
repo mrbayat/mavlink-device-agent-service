@@ -63,7 +63,7 @@ sudo mavlink-device-agent-setup --status
 
 پس از حذف کامل (`Remove everything`)، کاربر سیستم `mavlink-agent` باقی می‌ماند.
 
-`video.yaml` مشتق‌شده (در نبود فایل در بسته): bitrate 1 Mbps، SRT latency 400 ms، gop 20، queue 500 ms، پورت‌های 8890 / 8443.
+`video.yaml` را Management می‌سازد: bitrate 1 Mbps، SRT latency 400 ms، gop 20، queue 500 ms، پورت‌های 8890 / 8443.
 
 ### SRT latency rule of thumb
 
@@ -81,6 +81,7 @@ sudo ./installer/install.sh --status
 
 - خط `event=connected id=<id>`
 - هر حدود ۱۰ ثانیه `event=status service=agent sent=… dropped=… reconnects=…`
+- اگر کنترلر پرواز هنگام شروع وصل نباشد، سرویس بالا می‌ماند و هر چند ثانیه `event=link_open_failed` می‌نویسد؛ با وصل شدن آن `event=link_opened` می‌آید و نیازی به restart نیست
 - خطای TLS تکراری در journal نباشد
 
 ### Status line (video)

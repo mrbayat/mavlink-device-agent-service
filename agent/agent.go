@@ -106,14 +106,18 @@ func New(cfg File, tlsCfg *tls.Config, opts ...Option) *Agent {
 }
 
 // Start opens the local link if needed and begins reading and reconnecting.
+// A serial device that is not there yet is not an error: the flight controller
+// may be powered after the Pi, so localLoop keeps trying to open it.
 func (a *Agent) Start() error {
 	if a.link == nil {
-		l, err := openLink(a.cfg.Link, a.serialOpen)
-		if err != nil {
-			return err
-		}
-		a.link = l
 		a.ownsLink = true
+		if a.cfg.Link.Mode != modeSerial {
+			l, err := openLink(a.cfg.Link, a.serialOpen)
+			if err != nil {
+				return err
+			}
+			a.link = l
+		}
 	}
 	a.markFrame()
 	go a.localLoop()
