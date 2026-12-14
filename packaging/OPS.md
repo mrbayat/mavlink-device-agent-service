@@ -60,6 +60,9 @@ sudo mavlink-device-agent-setup --status
 - باینری‌ها: `/usr/bin/mavlink-device-agent`, `/usr/bin/mavlink-device-agent-video`
 - کانفیگ/گواهی: `/etc/mavlink-device-agent/`
 - unitها: `/lib/systemd/system/mavlink-device-agent*.service`
+- قانون udev: `/etc/udev/rules.d/78-mavlink-device-agent.rules` (نصب‌کننده می‌سازد و با حذف پاک می‌شود)
+
+`ModemManager` هر دستگاه USB سریال تازه را با فرمان‌های AT امتحان می‌کند و در آن مدت پورت را نگه می‌دارد (روی Pixhawk 6C حدود ۲۰ ثانیه اندازه‌گیری شد). نصب‌کننده شناسهٔ USB کنترلر پرواز را برمی‌دارد و با این قانون به ModemManager می‌گوید به آن دست نزند. قانون از دفعهٔ بعدی که کنترلر پرواز وصل شود اثر دارد. اگر کنترلر پرواز با مدل دیگری عوض شد، یک بار Restart از منو کافی است.
 
 پس از حذف کامل (`Remove everything`)، کاربر سیستم `mavlink-agent` باقی می‌ماند.
 

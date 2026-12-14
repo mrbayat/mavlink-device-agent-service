@@ -28,6 +28,7 @@ INSTALL_ROOT="/etc/mavlink-device-agent"
 CERTS_DIR="${INSTALL_ROOT}/certs"
 CONFIG_PATH="${INSTALL_ROOT}/agent.yaml"
 VIDEO_CONFIG_PATH="${INSTALL_ROOT}/video.yaml"
+MM_RULE_PATH="/etc/udev/rules.d/78-mavlink-device-agent.rules"
 AGENT_USER="mavlink-agent"
 AGENT_ZIP_GLOB="mavlink-device-agent-*.zip"
 CHECKSUM_FILE="checksum.sha256"
@@ -66,6 +67,7 @@ INSTALL_TMPDIR=""
 CHECK_TMP_DIR=""
 REWRITE_TMP=""
 VIDEO_CHECK_OUT=""
+SERIAL_DEVICE=""
 EXISTING_FOUND=0
 EXISTING_ROWS=()
 REMOVAL_DONE=0
@@ -982,6 +984,61 @@ detect_serial_device() {
   printf '%s' "${devices[0]}"
 }
 
+# ModemManager probes every new USB serial device with AT commands and holds the
+# port while it does (measured: 19 s on a Pixhawk 6C). During that time the agent
+# cannot open the flight controller. A udev rule tells it to leave this device alone.
+serial_usb_ids() {
+  local device="$1" props="" vendor="" product=""
+  props="$(udevadm info --query=property --name="${device}" 2>/dev/null)" || return 1
+  vendor="$(sed -n 's/^ID_VENDOR_ID=//p' <<<"${props}" | head -n 1)"
+  product="$(sed -n 's/^ID_MODEL_ID=//p' <<<"${props}" | head -n 1)"
+  if [[ ! "${vendor}" =~ ^[0-9a-fA-F]{4}$ || ! "${product}" =~ ^[0-9a-fA-F]{4}$ ]]; then
+    return 1
+  fi
+  printf '%s %s' "${vendor,,}" "${product,,}"
+}
+
+# Never fails the install: without the rule MAVLink still works, only later.
+install_modemmanager_rule() {
+  local device="$1" ids="" vendor="" product="" dir="" tmp=""
+  if ! command -v udevadm >/dev/null 2>&1 || ! ids="$(serial_usb_ids "${device}")"; then
+    log WARNING "USB ids of ${device} not available; if ModemManager is installed it may hold the flight controller port for about 20 s after it is connected"
+    return 0
+  fi
+  vendor="${ids% *}"
+  product="${ids#* }"
+  dir="$(dirname -- "${MM_RULE_PATH}")"
+  if ! mkdir -p -- "${dir}" || ! tmp="$(mktemp "${dir}/.mavlink-device-agent.XXXXXX")"; then
+    log WARNING "cannot write ${MM_RULE_PATH}; ModemManager may hold the flight controller port for about 20 s after it is connected"
+    return 0
+  fi
+  {
+    printf '# Written by the mavlink-device-agent installer. Removed with the installation.\n'
+    printf '# ModemManager must not probe the flight controller.\n'
+    printf 'ACTION!="add|change|move|bind", GOTO="mavlink_device_agent_end"\n'
+    printf 'SUBSYSTEMS=="usb", ATTRS{idVendor}=="%s", ATTRS{idProduct}=="%s", ENV{ID_MM_DEVICE_IGNORE}="1"\n' "${vendor}" "${product}"
+    printf 'LABEL="mavlink_device_agent_end"\n'
+  } >"${tmp}"
+  if ! chmod 0644 "${tmp}" || ! mv -f -- "${tmp}" "${MM_RULE_PATH}"; then
+    rm -f -- "${tmp}"
+    log WARNING "cannot write ${MM_RULE_PATH}; ModemManager may hold the flight controller port for about 20 s after it is connected"
+    return 0
+  fi
+  udevadm control --reload-rules >/dev/null 2>&1 || true
+  log INFO "ModemManager will leave the flight controller alone (USB ${vendor}:${product}), from the next time it is connected: ${MM_RULE_PATH}"
+}
+
+remove_modemmanager_rule() {
+  if [[ "${MM_RULE_PATH}" != "/etc/udev/rules.d/78-mavlink-device-agent.rules" ]]; then
+    die "refusing to remove unexpected rule path ${MM_RULE_PATH}"
+  fi
+  if [[ -e "${MM_RULE_PATH}" ]]; then
+    rm -f -- "${MM_RULE_PATH}"
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    log INFO "removed ${MM_RULE_PATH}"
+  fi
+}
+
 resolve_serial_and_rewrite_agent_yaml() {
   local yaml_path="$1"
   if [[ ! -f "${yaml_path}" ]]; then
@@ -1054,6 +1111,7 @@ PY
     rm -f -- "${tmp}"
   fi
   REWRITE_TMP=""
+  SERIAL_DEVICE="${detected}"
   log SUCCESS "serial configured device=${detected} baud=${baud} path=${yaml_path}"
 }
 
@@ -1239,6 +1297,7 @@ perform_remove() {
   log INFO "removing previous installation"
   stop_disable_units
   remove_legacy_video
+  remove_modemmanager_rule
   clear_certs_dir_contents
   if [[ "${VIDEO_CONFIG_PATH}" == "/etc/mavlink-device-agent/video.yaml" ]]; then
     rm -f -- "${VIDEO_CONFIG_PATH}"
@@ -1715,6 +1774,9 @@ do_install() {
   # Package is on disk; later failures must show the no-working retry block.
   REMOVAL_DONE=1
   install_configs
+  if [[ -n "${SERIAL_DEVICE}" ]]; then
+    install_modemmanager_rule "${SERIAL_DEVICE}"
+  fi
   start_chosen
   verify_installation
   print_summary
@@ -1800,6 +1862,7 @@ do_restart() {
       link_mode="$(agent_yaml_link_mode "${CONFIG_PATH}")"
       if [[ "${link_mode}" == "serial" ]]; then
         resolve_serial_and_rewrite_agent_yaml "${CONFIG_PATH}"
+        install_modemmanager_rule "${SERIAL_DEVICE}"
       else
         log INFO "link.mode=${link_mode}; skipping serial re-detect for restart"
       fi

@@ -206,6 +206,23 @@ echo "Jan 01 00:00:00 host ${unit:-unknown}[0]: event=status service=${unit:-unk
 exit 0
 EOF
 
-chmod 0755 /stubs/bin/systemctl /stubs/bin/systemd-run /stubs/bin/journalctl
+cat > /stubs/bin/udevadm <<'EOF'
+#!/bin/bash
+# info: the USB ids of the fake flight controller (nothing with MOCK_UDEV_NO_IDS=1).
+# control: counted, so a test can see that the rules were reloaded.
+STATE=/var/lib/mavlink-mock-systemd
+case "${1:-}" in
+  info)
+    [[ "${MOCK_UDEV_NO_IDS:-}" == "1" ]] && exit 0
+    printf 'DEVNAME=/dev/ttyACM0\nID_VENDOR_ID=3162\nID_MODEL_ID=0053\n'
+    ;;
+  control)
+    echo "$*" >> "$STATE/udev-control.log"
+    ;;
+esac
+exit 0
+EOF
+
+chmod 0755 /stubs/bin/systemctl /stubs/bin/systemd-run /stubs/bin/journalctl /stubs/bin/udevadm
 export PATH="/stubs/bin:${PATH}"
 echo "mock systemd installed on PATH"

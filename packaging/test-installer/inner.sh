@@ -847,4 +847,40 @@ grep -q 'last: (no log line from this start yet)' "${WORK}/silent-status.out" ||
 "${INSTALL}" --remove --yes >/dev/null 2>&1
 pass "case24 status line of the running instance"
 
+# ---------- Case 25: ModemManager is told to leave the flight controller alone ----------
+RULE=/etc/udev/rules.d/78-mavlink-device-agent.rules
+UDEV_LOG=/var/lib/mavlink-mock-systemd/udev-control.log
+mkdir -p /dev/serial/by-id
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+pkg="${WORK}/mm-rule"
+gen_pkg_dir "${pkg}" "device-mm-rule"
+rm -f "${RULE}" "${UDEV_LOG}"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install all --yes >"${WORK}/mm-rule.out" 2>&1
+[[ -f "${RULE}" ]] || fail "case25: rule not written"
+[[ "$(stat -c '%U:%G %a' "${RULE}")" == "root:root 644" ]] || fail "case25: rule owner/mode"
+grep -qxF 'SUBSYSTEMS=="usb", ATTRS{idVendor}=="3162", ATTRS{idProduct}=="0053", ENV{ID_MM_DEVICE_IGNORE}="1"' "${RULE}" \
+  || fail "case25: rule line wrong: $(cat "${RULE}")"
+grep -q -- '--reload-rules' "${UDEV_LOG}" || fail "case25: udev rules not reloaded"
+[[ -z "$(find /etc/udev/rules.d -maxdepth 1 -name '.mavlink-device-agent.*')" ]] || fail "case25: temp file left behind"
+# Restart re-detects the flight controller and writes the rule again.
+rm -f "${RULE}"
+printf '6\n9\n' | script -q -c "${INSTALL}" /dev/null >"${WORK}/mm-rule-restart.out" 2>&1 || fail "case25: restart failed"
+[[ -f "${RULE}" ]] || fail "case25: rule not written on restart"
+# Remove takes the rule away.
+"${INSTALL}" --remove --yes >"${WORK}/mm-rule-remove.out" 2>&1
+[[ ! -e "${RULE}" ]] || fail "case25: rule left after remove"
+# No USB ids: the install still succeeds, says so, and writes no rule.
+MOCK_UDEV_NO_IDS=1 STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install mavlink --yes >"${WORK}/mm-rule-noids.out" 2>&1 \
+  || fail "case25: install without USB ids failed"
+[[ ! -e "${RULE}" ]] || fail "case25: rule written without USB ids"
+grep -q 'WARNING.*USB ids of .* not available' "${WORK}/mm-rule-noids.out" || fail "case25: no warning without USB ids"
+"${INSTALL}" --remove --yes >/dev/null 2>&1
+# Camera only: there is no flight controller to protect.
+rm -f /dev/serial/by-id/usb-TEST-if00 /dev/ttyACM0
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install camera --yes >/dev/null 2>&1 || fail "case25: camera-only install failed"
+[[ ! -e "${RULE}" ]] || fail "case25: rule written for camera-only"
+"${INSTALL}" --remove --yes >/dev/null 2>&1
+pass "case25 ModemManager ignore rule"
+
 echo "ALL installer container tests passed" >&2
