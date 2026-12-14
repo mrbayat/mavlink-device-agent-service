@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install, check, or remove mavlink-device-agent and the optional camera service.
-# Package dir: agent.yaml, ca.pem, client.pem, client.key, optional video.yaml,
-# optional mavlink-device-agent-*.zip + checksum.sha256.
+# Package dir: agent.yaml, ca.pem, client.pem, client.key, video.yaml (needed
+# for the camera), optional mavlink-device-agent-*.zip + checksum.sha256.
 # Deb: the single .deb inside that zip, or the sibling of this installer
 # (mavlink-device-agent_*_arm64.deb) after the software zip is extracted.
 set -euo pipefail
@@ -16,6 +16,9 @@ AGENT_SERVICE="mavlink-device-agent"
 VIDEO_SERVICE="mavlink-device-agent-video"
 AGENT_UNIT="${AGENT_SERVICE}.service"
 VIDEO_UNIT="${VIDEO_SERVICE}.service"
+# The deb installs this installer as SETUP_CMD, so the menu stays available
+# after the package directory is gone.
+SETUP_CMD="/usr/bin/mavlink-device-agent-setup"
 AGENT_BIN="/usr/bin/mavlink-device-agent"
 VIDEO_BIN="/usr/bin/mavlink-device-agent-video"
 LEGACY_VIDEO_BIN="/usr/local/bin/mavlink-device-agent-video"
@@ -34,12 +37,6 @@ CA_PEM="ca.pem"
 CLIENT_PEM="client.pem"
 CLIENT_KEY="client.key"
 LOG_PREFIX="[mavlink-device-agent-install]"
-SRT_PORT=8890
-TOKEN_PORT=8443
-BITRATE_BPS=1000000
-GOP=20
-LATENCY_MS=400
-QUEUE_MS=500
 VIDEO_CHECK_RUNTIME_DIR="mavlink-device-agent-video-check"
 
 GST_PACKAGES=(
@@ -613,20 +610,6 @@ PY
   fi
 }
 
-require_stream_safe_id() {
-  python3 - "${AGENT_ID}" <<'PY' || die "agent.yaml id cannot be used as a video stream id"
-import re
-import sys
-ident = sys.argv[1]
-if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ident):
-    print(
-        "agent.yaml id must match [A-Za-z0-9_-]{1,64} to derive streamid publish:dm/<id>/cam0",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-PY
-}
-
 agent_yaml_link_mode() {
   local path="$1"
   python3 - "${path}" <<'PY' || die "failed to read link.mode from agent.yaml"
@@ -791,7 +774,7 @@ preflight_package() {
     fi
   fi
   if [[ "${ACTION}" != "check" ]] && mode_includes_camera && [[ ! -f "${PACKAGE_DIR}/${VIDEO_YAML}" ]]; then
-    require_stream_safe_id
+    die "this package has no ${VIDEO_YAML}, so the camera cannot be installed from it. Video is not enabled in Management (connection_packages.video) or the package is older; create a new package, or install MAVLink only."
   fi
   if [[ "${ACTION}" != "check" ]] && mode_includes_mavlink; then
     local link_mode=""
@@ -1329,148 +1312,6 @@ atomic_install_file() {
   log INFO "installed ${dest}"
 }
 
-write_derived_video_yaml() {
-  local dest="$1"
-  python3 - \
-    "${dest}" \
-    "${AGENT_ID}" \
-    "${AGENT_ROUTER}" \
-    "${AGENT_SERVER_NAME}" \
-    "${AGENT_CA_FILE}" \
-    "${AGENT_CERT_FILE}" \
-    "${AGENT_KEY_FILE}" \
-    "${BITRATE_BPS}" \
-    "${GOP}" \
-    "${LATENCY_MS}" \
-    "${QUEUE_MS}" \
-    "${SRT_PORT}" \
-    "${TOKEN_PORT}" \
-    <<'PY' || return 1
-import re
-import sys
-
-if len(sys.argv) != 14:
-    print("internal: video yaml args", file=sys.stderr)
-    sys.exit(1)
-
-dest = sys.argv[1]
-ident = sys.argv[2]
-router = sys.argv[3]
-server_name = sys.argv[4]
-ca = sys.argv[5]
-cert = sys.argv[6]
-key = sys.argv[7]
-bitrate = sys.argv[8]
-gop = sys.argv[9]
-latency = sys.argv[10]
-queue = sys.argv[11]
-srt_port = sys.argv[12]
-token_port = sys.argv[13]
-
-def host_from_router(value):
-    if value.count(":") < 1:
-        print("router is not host:port", file=sys.stderr)
-        sys.exit(1)
-    host, sep, port = value.rpartition(":")
-    if not host or not sep or not port:
-        print("router is not host:port", file=sys.stderr)
-        sys.exit(1)
-    if host.startswith("[") and not host.endswith("]"):
-        print("router: invalid host:port", file=sys.stderr)
-        sys.exit(1)
-    return host
-
-def q(value, label):
-    if not isinstance(value, str) or value.strip() == "" or value != value.strip():
-        print(f"{label}: empty", file=sys.stderr)
-        sys.exit(1)
-    if any(ord(ch) < 32 for ch in value):
-        print(f"{label}: contains control characters", file=sys.stderr)
-        sys.exit(1)
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return '"' + escaped + '"'
-
-if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ident):
-    print(
-        "agent.yaml id must match [A-Za-z0-9_-]{1,64} to derive streamid publish:dm/<id>/cam0",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-
-for label, raw in (
-    ("bitrate", bitrate),
-    ("gop", gop),
-    ("latency", latency),
-    ("queue", queue),
-    ("srt_port", srt_port),
-    ("token_port", token_port),
-):
-    if not raw.isdigit() or int(raw) <= 0:
-        print(f"invalid numeric video setting {label}: {raw}", file=sys.stderr)
-        sys.exit(1)
-
-host = host_from_router(router.strip())
-text = """# TRANSITIONAL: derived from agent.yaml until Management supplies video.yaml
-video:
-  enabled: true
-  camera:
-    device: auto
-    width: 1280
-    height: 720
-    fps: 30
-  encoder:
-    bitrate_bps: {bitrate}
-    gop: {gop}
-  srt:
-    address: {address}
-    streamid: {streamid}
-    latency_ms: {latency}
-    peer_idle_timeout: 5s
-    passphrase: ""
-    queue_ms: {queue}
-  auth:
-    mode: token
-    token_url: {token_url}
-    server_name: {server_name}
-    ca_file: {ca}
-    cert_file: {cert}
-    key_file: {key}
-    timeout: 5s
-  stall_timeout: 3s
-  startup_timeout: 10s
-  status_interval: 10s
-""".format(
-    bitrate=int(bitrate),
-    gop=int(gop),
-    latency=int(latency),
-    queue=int(queue),
-    address=q(host + ":" + srt_port, "srt address"),
-    streamid=q("publish:dm/" + ident + "/cam0", "streamid"),
-    token_url=q("https://" + host + ":" + token_port + "/v1/token", "token_url"),
-    server_name=q(server_name.strip(), "server_name"),
-    ca=q(ca.strip(), "ca_file"),
-    cert=q(cert.strip(), "cert_file"),
-    key=q(key.strip(), "key_file"),
-)
-with open(dest, "w", encoding="utf-8") as fh:
-    fh.write(text)
-PY
-}
-
-install_derived_video_yaml() {
-  local dir tmp
-  dir="$(dirname -- "${VIDEO_CONFIG_PATH}")"
-  mkdir -p -- "${dir}"
-  tmp="$(mktemp "${dir}/.video.yaml.XXXXXX")" || die "cannot stage video.yaml"
-  if ! write_derived_video_yaml "${tmp}"; then
-    rm -f -- "${tmp}"
-    die "failed to derive video.yaml"
-  fi
-  commit_staged_file "${tmp}" "${VIDEO_CONFIG_PATH}"
-  VIDEO_CONFIG_SOURCE="derived"
-  log INFO "video.yaml was derived from agent.yaml"
-}
-
 install_configs() {
   if ! id -u "${AGENT_USER}" >/dev/null 2>&1; then
     die "user ${AGENT_USER} does not exist after package install"
@@ -1486,13 +1327,9 @@ install_configs() {
   atomic_install_file "${PACKAGE_DIR}/${CLIENT_KEY}" "${CERTS_DIR}/${CLIENT_KEY}"
   atomic_install_file "${PACKAGE_DIR}/${AGENT_YAML}" "${CONFIG_PATH}"
   if mode_includes_camera; then
-    if [[ -f "${PACKAGE_DIR}/${VIDEO_YAML}" ]]; then
-      atomic_install_file "${PACKAGE_DIR}/${VIDEO_YAML}" "${VIDEO_CONFIG_PATH}"
-      VIDEO_CONFIG_SOURCE="supplied"
-      log INFO "installed supplied video.yaml"
-    else
-      install_derived_video_yaml
-    fi
+    # Preflight already refused a camera install without video.yaml.
+    atomic_install_file "${PACKAGE_DIR}/${VIDEO_YAML}" "${VIDEO_CONFIG_PATH}"
+    VIDEO_CONFIG_SOURCE="installed"
   else
     VIDEO_CONFIG_SOURCE="absent"
   fi
@@ -1780,9 +1617,18 @@ unit_last_journal_line() {
     printf '%s' ""
     return 0
   fi
-  line="$(journalctl -u "${unit}" -n 80 --no-pager 2>/dev/null | grep 'event=status' | tail -n 1 || true)"
+  # Only the running instance: after a reinstall or restart the journal still
+  # holds lines of the previous process, and showing those as "last" misleads.
+  local invocation=""
+  invocation="$(systemctl show -p InvocationID --value "${unit}" 2>/dev/null || true)"
+  invocation="$(trim_ws "${invocation}")"
+  if [[ -z "${invocation}" ]]; then
+    printf '%s' ""
+    return 0
+  fi
+  line="$(journalctl "_SYSTEMD_INVOCATION_ID=${invocation}" -n 80 --no-pager 2>/dev/null | grep 'event=status' | tail -n 1 || true)"
   if [[ -z "${line}" ]]; then
-    line="$(journalctl -u "${unit}" -n 1 --no-pager -o cat 2>/dev/null || true)"
+    line="$(journalctl "_SYSTEMD_INVOCATION_ID=${invocation}" -n 1 --no-pager 2>/dev/null | tail -n 1 || true)"
   fi
   printf '%s' "${line}"
 }
@@ -1801,6 +1647,8 @@ print_unit_status_lines() {
     last="$(unit_last_journal_line "${unit}")"
     if [[ -n "${last}" ]]; then
       log INFO "unit ${unit} last: ${last}"
+    else
+      log INFO "unit ${unit} last: (no log line from this start yet)"
     fi
   fi
 }
@@ -1818,7 +1666,7 @@ print_summary() {
   if [[ "${VIDEO_CONFIG_SOURCE}" == "absent" ]]; then
     log INFO "video.yaml: not installed"
   else
-    log INFO "video.yaml: ${VIDEO_CONFIG_PATH} (${VIDEO_CONFIG_SOURCE})"
+    log INFO "video.yaml: ${VIDEO_CONFIG_PATH}"
   fi
   log INFO "certs: ${CERTS_DIR} (root:${AGENT_USER} 0640, directory 0750)"
   case "${VERIFY_RESULT}" in
@@ -1826,6 +1674,9 @@ print_summary() {
     camera) log WARNING "verification: FAIL camera (install kept)" ;;
     *) log SUCCESS "verification: ok" ;;
   esac
+  if [[ -x "${SETUP_CMD}" ]]; then
+    log INFO "status, logs, restart and remove any time: sudo $(basename -- "${SETUP_CMD}")"
+  fi
 }
 
 do_install() {
@@ -2047,17 +1898,8 @@ maybe_runtime_check() {
   elif [[ -f "${PACKAGE_DIR}/${VIDEO_YAML}" ]]; then
     ensure_check_tmp
     cfg="$(stage_unit_readable_file "${PACKAGE_DIR}/${VIDEO_YAML}")"
-  elif [[ -f "${AGENT_CA_FILE}" && -f "${AGENT_CERT_FILE}" && -f "${AGENT_KEY_FILE}" ]]; then
-    ensure_check_tmp
-    cfg="${CHECK_TMP_DIR}/video.yaml"
-    if ! write_derived_video_yaml "${cfg}"; then
-      die "failed to derive video.yaml for check"
-    fi
-    chown "root:${UNIT_GROUP}" "${cfg}"
-    chmod 0640 "${cfg}"
-    log INFO "video.yaml was derived from agent.yaml"
   else
-    log WARNING "video binary present but no readable video config and certs; skipped video --check"
+    log INFO "no video.yaml installed or in the package; skipped video --check"
     return 0
   fi
   run_video_check "${VIDEO_BIN}" "${cfg}"

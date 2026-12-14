@@ -42,6 +42,17 @@ sudo ./installer/install.sh --check
 
 اگر نصب قبلی باشد، installer جدول نسخه/`id` را نشان می‌دهد و فقط با `YES` (یا `--yes`) پاک‌سازی کامل و نصب مجدد می‌کند.
 
+از بستهٔ Management کافی است در پوشهٔ `dm_link` بزنی `sudo bash ./install.sh`؛ آن اسکریپت همین installer را از داخل zip اجرا می‌کند.
+
+بعد از نصب، منو بدون پوشهٔ بسته هم در دسترس است (وضعیت، لاگ، restart، stop، حذف):
+
+```text
+sudo mavlink-device-agent-setup
+sudo mavlink-device-agent-setup --status
+```
+
+نصب دوربین به `video.yaml` داخل بسته نیاز دارد (Management آن را می‌سازد). بسته‌ای که `video.yaml` ندارد فقط «MAVLink only» نصب می‌شود.
+
 بستهٔ GStreamer فقط وقتی camera انتخاب شود با `apt` نصب می‌شود (وابستگی سخت deb نیست). اگر `unzip` / `openssl` / `python3-yaml` نباشند، installer قبل از حذف نصب قبلی آن‌ها را با apt نصب می‌کند.
 
 ## ج) مسیرها

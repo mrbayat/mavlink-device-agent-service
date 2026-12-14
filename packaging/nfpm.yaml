@@ -15,6 +15,15 @@ contents:
   - src: /usr/bin/mavlink-device-agent
     dst: /usr/bin/mavlink-device-agent-video
     type: symlink
+  # The installer stays on the device as a command, so status, logs, restart
+  # and remove do not need the package directory.
+  - src: installer/install.sh
+    dst: /usr/share/mavlink-device-agent/install.sh
+    file_info:
+      mode: 0755
+  - src: /usr/share/mavlink-device-agent/install.sh
+    dst: /usr/bin/mavlink-device-agent-setup
+    type: symlink
   - src: packaging/mavlink-device-agent.service
     dst: /lib/systemd/system/mavlink-device-agent.service
     file_info:

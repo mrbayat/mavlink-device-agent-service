@@ -131,6 +131,12 @@ contents:
   - src: /usr/bin/mavlink-device-agent
     dst: /usr/bin/mavlink-device-agent-video
     type: symlink
+  - src: ${SRC}/installer/install.sh
+    dst: /usr/share/mavlink-device-agent/install.sh
+    file_info: { mode: 0755 }
+  - src: /usr/share/mavlink-device-agent/install.sh
+    dst: /usr/bin/mavlink-device-agent-setup
+    type: symlink
   - src: ${out}/units/mavlink-device-agent.service
     dst: /lib/systemd/system/mavlink-device-agent.service
     file_info: { mode: 0644 }
@@ -181,6 +187,36 @@ link:
   device: /dev/ttyACM0
   baud: 115200
 identifier: 1
+EOF
+  cat > "${dest}/video.yaml" <<EOF
+video:
+    enabled: true
+    camera:
+        device: auto
+        width: 1280
+        height: 720
+        fps: 30
+    encoder:
+        bitrate_bps: 1000000
+        gop: 20
+    srt:
+        address: router.example:8890
+        streamid: publish:dm/${cn}/cam0
+        latency_ms: 400
+        peer_idle_timeout: 5s
+        passphrase: ""
+        queue_ms: 500
+    auth:
+        mode: token
+        token_url: https://router.example:8443/v1/token
+        server_name: router.example
+        ca_file: /etc/mavlink-device-agent/certs/ca.pem
+        cert_file: /etc/mavlink-device-agent/certs/client.pem
+        key_file: /etc/mavlink-device-agent/certs/client.key
+        timeout: 5s
+    stall_timeout: 3s
+    startup_timeout: 10s
+    status_interval: 10s
 EOF
   cp -f "${WORK}/pkg020/mavlink-device-agent-0.2.0.zip" "${dest}/"
   cp -f "${WORK}/pkg020/checksum.sha256" "${dest}/"
@@ -475,16 +511,32 @@ set -e
 grep -q 'NOT VERIFIED' "${WORK}/token.out" || fail "missing NOT VERIFIED block"
 pass "case10 token NOT VERIFIED"
 
-# ---------- Case 11: derived vs supplied video.yaml ----------
-dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
-rm -rf /etc/mavlink-device-agent
-pkg="${WORK}/derived"
-gen_pkg_dir "${pkg}" "device-derived"
-STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install camera --yes
-grep -q 'bitrate_bps: 1000000' /etc/mavlink-device-agent/video.yaml || fail "derived bitrate"
-grep -q 'latency_ms: 400' /etc/mavlink-device-agent/video.yaml || fail "derived latency"
-grep -q 'TRANSITIONAL' /etc/mavlink-device-agent/video.yaml || fail "derived marker"
-pass "case11 derived video.yaml"
+# ---------- Case 11: camera needs the package's video.yaml ----------
+# A package without video.yaml (video disabled in Management) must refuse a
+# camera install before touching the existing installation, and still allow
+# MAVLink only.
+mkdir -p /dev/serial/by-id
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+pkg="${WORK}/novideo"
+gen_pkg_dir "${pkg}" "device-novideo"
+rm -f "${pkg}/video.yaml"
+before="$(tree_checksum)"
+set +e
+"${INSTALL}" --package-dir "${pkg}" --install camera --yes >"${WORK}/novideo.out" 2>&1
+ec=$?
+set -e
+[[ "${ec}" -eq 1 ]] || fail "case11: camera install without video.yaml should exit 1, got ${ec}"
+grep -q 'has no video.yaml' "${WORK}/novideo.out" || fail "case11: missing explanation"
+after="$(tree_checksum)"
+[[ "${before}" == "${after}" ]] || fail "case11: existing install changed"
+if grep -q 'TRANSITIONAL' "${SRC}/installer/install.sh"; then
+  fail "case11: installer still contains the transitional derived config"
+fi
+"${INSTALL}" --package-dir "${pkg}" --install mavlink --yes >/dev/null 2>&1 \
+  || fail "case11: MAVLink-only install must work without video.yaml"
+[[ ! -f /etc/mavlink-device-agent/video.yaml ]] || fail "case11: video.yaml must not exist after MAVLink-only"
+pass "case11 camera refused without video.yaml"
 
 dpkg --purge mavlink-device-agent >/dev/null 2>&1 || true
 rm -rf /etc/mavlink-device-agent
@@ -512,7 +564,8 @@ EOF
 STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install camera --yes
 grep -q 'bitrate_bps: 424242' /etc/mavlink-device-agent/video.yaml || fail "supplied yaml not used"
 grep -q 'supplied' /etc/mavlink-device-agent/video.yaml || fail "supplied marker missing"
-pass "case11 supplied video.yaml"
+assert_owner_mode /etc/mavlink-device-agent/video.yaml root:mavlink-agent 640
+pass "case11 package video.yaml installed unchanged"
 
 # ---------- Management-compat: zip has one top-level .deb ----------
 unzip -Z1 "${WORK}/pkg020/mavlink-device-agent-0.2.0.zip" | grep -E '\.deb$' | grep -v '/' >/dev/null \
@@ -748,5 +801,50 @@ STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install all --yes
 grep -qi 'not empty so not removed' "${WORK}/rm-warn.out" && fail "case22: dpkg not-empty warning present"
 grep -qi 'not removed' "${WORK}/rm-warn.out" && fail "case22: unexpected not removed"
 pass "case22 remove without dpkg warning"
+
+# ---------- Case 23: the menu stays available as a command ----------
+mkdir -p /dev/serial/by-id
+touch /dev/ttyACM0
+ln -sfn /dev/ttyACM0 /dev/serial/by-id/usb-TEST-if00
+pkg="${WORK}/setup-cmd"
+gen_pkg_dir "${pkg}" "device-setup-cmd"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install all --yes >"${WORK}/setup-install.out" 2>&1
+[[ -L /usr/bin/mavlink-device-agent-setup ]] || fail "case23: setup command missing"
+cmp -s /usr/share/mavlink-device-agent/install.sh "${SRC}/installer/install.sh" \
+  || fail "case23: installed installer differs from the packaged one"
+grep -q 'sudo mavlink-device-agent-setup' "${WORK}/setup-install.out" || fail "case23: summary does not mention the command"
+# Works from a directory that is not a package directory.
+(cd / && mavlink-device-agent-setup --status) >"${WORK}/setup-status.out" 2>&1 || fail "case23: setup --status failed"
+grep -q 'installed id .*device-setup-cmd' "${WORK}/setup-status.out" || fail "case23: status via setup command"
+# Removing through the command deletes the command itself and must still finish.
+(cd / && mavlink-device-agent-setup --remove --yes) >"${WORK}/setup-remove.out" 2>&1 || fail "case23: remove via setup command failed"
+grep -q 'remove complete' "${WORK}/setup-remove.out" || fail "case23: remove did not complete"
+[[ ! -e /usr/bin/mavlink-device-agent-setup && ! -e /usr/share/mavlink-device-agent/install.sh ]] \
+  || fail "case23: setup command left behind"
+pass "case23 setup command"
+
+# ---------- Case 24: "last" status line is from the running instance ----------
+pkg="${WORK}/fresh-status"
+gen_pkg_dir "${pkg}" "device-fresh-status"
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install all --yes >/dev/null 2>&1
+first="$(systemctl show -p InvocationID --value mavlink-device-agent.service)"
+[[ -n "${first}" ]] || fail "case24: mock has no invocation id"
+# Reinstall: the journal now also holds lines of the previous instance.
+STUB_VIDEO_CHECK=ok "${INSTALL}" --package-dir "${pkg}" --install all --yes >"${WORK}/fresh-status.out" 2>&1
+second="$(systemctl show -p InvocationID --value mavlink-device-agent.service)"
+[[ -n "${second}" && "${second}" != "${first}" ]] || fail "case24: invocation id did not change on reinstall"
+grep -q "unit mavlink-device-agent.service last: .*invocation=${second}" "${WORK}/fresh-status.out" \
+  || fail "case24: summary does not show the running instance's line"
+if grep -q "invocation=${first}" "${WORK}/fresh-status.out"; then
+  fail "case24: summary shows a line of the previous instance"
+fi
+if grep -q 'STALE' "${WORK}/fresh-status.out"; then
+  fail "case24: summary shows an unfiltered journal line"
+fi
+# A unit that has logged nothing since it started says so instead of showing old lines.
+MOCK_JOURNAL_SILENT=1 "${INSTALL}" --status >"${WORK}/silent-status.out" 2>&1
+grep -q 'last: (no log line from this start yet)' "${WORK}/silent-status.out" || fail "case24: silent unit not reported"
+"${INSTALL}" --remove --yes >/dev/null 2>&1
+pass "case24 status line of the running instance"
 
 echo "ALL installer container tests passed" >&2

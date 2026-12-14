@@ -82,6 +82,8 @@ case "$cmd" in
   start)
     unit="${1:-}"; unit="${unit%.service}.service"
     touch "$STATE/active/$unit"
+    # A new invocation id per start, like systemd.
+    od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > "$STATE/active/${unit}.invocation"
     for f in "/lib/systemd/system/${unit}" "/etc/systemd/system/${unit}"; do
       if [[ -f "$f" ]]; then
         exe="$(awk -F= '/^ExecStart=/{print substr($0,index($0,"=")+1); exit}' "$f")"
@@ -100,7 +102,7 @@ case "$cmd" in
       kill "$(cat "$STATE/active/${unit}.pid")" 2>/dev/null || true
       rm -f "$STATE/active/${unit}.pid"
     fi
-    rm -f "$STATE/active/$unit"
+    rm -f "$STATE/active/$unit" "$STATE/active/${unit}.invocation"
     exit 0
     ;;
   restart)
@@ -127,7 +129,12 @@ case "$cmd" in
       [[ -f "$f" ]] && { file="$f"; break; }
     done
     [[ -n "$file" ]] || exit 1
-    val="$(awk -F= -v p="$prop" '$1==p{print $2; exit}' "$file")"
+    if [[ "$prop" == "InvocationID" ]]; then
+      val=""
+      [[ -f "$STATE/active/${unit}.invocation" ]] && val="$(cat "$STATE/active/${unit}.invocation")"
+    else
+      val="$(awk -F= -v p="$prop" '$1==p{print $2; exit}' "$file")"
+    fi
     if [[ "$value_only" -eq 1 ]]; then
       echo "$val"
     else
@@ -170,16 +177,32 @@ EOF
 
 cat > /stubs/bin/journalctl <<'EOF'
 #!/bin/bash
-# Emit a stable status line so installer summary/status can parse event=status.
-unit=""
+# Selected by invocation id: one status line of that instance (or nothing with
+# MOCK_JOURNAL_SILENT=1). Selected by unit only: a line marked STALE, standing
+# for whatever an earlier process left in the journal.
+STATE=/var/lib/mavlink-mock-systemd
+unit=""; invocation=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -u) unit="$2"; shift 2 ;;
+    _SYSTEMD_INVOCATION_ID=*) invocation="${1#_SYSTEMD_INVOCATION_ID=}"; shift ;;
     *) shift ;;
   esac
 done
+if [[ -n "$invocation" ]]; then
+  [[ "${MOCK_JOURNAL_SILENT:-}" == "1" ]] && exit 0
+  for f in "$STATE"/active/*.invocation; do
+    [[ -f "$f" ]] || continue
+    if [[ "$(cat "$f")" == "$invocation" ]]; then
+      name="$(basename "$f" .service.invocation)"
+      echo "Jan 01 00:00:00 host ${name}[1]: event=status service=${name} sent=1 dropped=0 reconnects=0 invocation=${invocation}"
+      exit 0
+    fi
+  done
+  exit 0
+fi
 unit="${unit%.service}"
-echo "event=status service=${unit:-unknown} sent=1 dropped=0 reconnects=0"
+echo "Jan 01 00:00:00 host ${unit:-unknown}[0]: event=status service=${unit:-unknown} STALE"
 exit 0
 EOF
 
