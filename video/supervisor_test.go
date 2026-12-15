@@ -197,7 +197,8 @@ func (n *noopSRT) SwapBytesSent() uint64 { return 0 }
 func (n *noopSRT) SnapshotStats() (float64, uint64, uint64, uint64, float64, bool) {
 	return 0, 0, 0, 0, 0, false
 }
-func (n *noopSRT) Close() {}
+func (n *noopSRT) LiveStats() abrSample { return abrSample{Connected: n.connected} }
+func (n *noopSRT) Close()               {}
 
 // blockingWriteSRT stalls the SRT write path while SnapshotStats stays instant.
 type blockingWriteSRT struct {
@@ -235,7 +236,8 @@ func (b *blockingWriteSRT) SnapshotStats() (float64, uint64, uint64, uint64, flo
 	b.snapshots.Add(1)
 	return 1, 0, 0, 0, 0, true
 }
-func (b *blockingWriteSRT) Close() {}
+func (b *blockingWriteSRT) LiveStats() abrSample { return abrSample{Connected: true} }
+func (b *blockingWriteSRT) Close()               {}
 
 func TestStatusCadenceWhileSRTWriteBlocked(t *testing.T) {
 	script := filepath.Join("testdata", "fake-runner.py")

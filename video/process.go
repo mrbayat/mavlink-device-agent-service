@@ -92,6 +92,11 @@ func (r *RunnerProc) SendJSON(cmd string, extra map[string]any) error {
 	return err
 }
 
+// SetBitrate changes the encoder target in the running pipeline (no restart).
+func (r *RunnerProc) SetBitrate(bps int) error {
+	return r.SendJSON("set_bitrate", map[string]any{"bps": bps})
+}
+
 func (r *RunnerProc) ForceIDR() error {
 	return r.SendJSON("force_idr", nil)
 }

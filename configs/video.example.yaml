@@ -8,6 +8,10 @@ video:
   encoder:
     bitrate_bps: 2500000
     gop: 20
+    # adaptive: the bitrate moves between min_bitrate_bps and bitrate_bps with
+    # the state of the link. Absent or false = fixed at bitrate_bps.
+    adaptive: true
+    min_bitrate_bps: 300000
   srt:
     address: "127.0.0.1:8890"
     streamid: "publish:dm/pi01/cam0"

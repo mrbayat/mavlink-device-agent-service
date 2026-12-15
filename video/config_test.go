@@ -153,3 +153,34 @@ video:
 		t.Fatal("expected error")
 	}
 }
+
+func TestAdaptiveBitrateConfig(t *testing.T) {
+	const head = "video:\n  srt:\n    address: \"127.0.0.1:8890\"\n    streamid: \"publish:dm/x/cam0\"\n  auth:\n    mode: none\n  encoder:\n    bitrate_bps: 2000000\n"
+	for _, tc := range []struct {
+		name     string
+		extra    string
+		adaptive bool
+		min      int
+		bad      bool
+	}{
+		{name: "absent: fixed bitrate, as before", extra: "", adaptive: false, min: 300_000},
+		{name: "on with default floor", extra: "    adaptive: true\n", adaptive: true, min: 300_000},
+		{name: "on with a floor", extra: "    adaptive: true\n    min_bitrate_bps: 500000\n", adaptive: true, min: 500_000},
+		{name: "floor above the ceiling is the ceiling", extra: "    adaptive: true\n    min_bitrate_bps: 9000000\n", adaptive: true, min: 2_000_000},
+		{name: "negative floor", extra: "    adaptive: true\n    min_bitrate_bps: -1\n", bad: true},
+	} {
+		f, err := parse([]byte(head + tc.extra))
+		if tc.bad {
+			if err == nil {
+				t.Fatalf("%s: accepted", tc.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if f.Adaptive != tc.adaptive || f.MinBitrateBPS != tc.min || f.BitrateBPS != 2_000_000 {
+			t.Fatalf("%s: adaptive=%v min=%d bitrate=%d", tc.name, f.Adaptive, f.MinBitrateBPS, f.BitrateBPS)
+		}
+	}
+}

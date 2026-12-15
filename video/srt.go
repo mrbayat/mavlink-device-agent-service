@@ -30,6 +30,7 @@ type SRTClient struct {
 	bytesSent atomic.Uint64
 
 	tracker statsTracker
+	live    atomic.Pointer[abrSample] // latest reading of the current connection
 }
 
 func newSRTClient(addr, streamID, passphrase string, latency, peerIdleTimeout time.Duration, tokens *TokenClient, log *logger) *SRTClient {
@@ -47,7 +48,19 @@ func newSRTClient(addr, streamID, passphrase string, latency, peerIdleTimeout ti
 	}
 }
 
-func (c *SRTClient) Connected() bool       { return c.connected.Load() }
+func (c *SRTClient) Connected() bool { return c.connected.Load() }
+
+// LiveStats returns the latest reading for the bitrate controller. It never
+// blocks and does not touch the interval counters of SnapshotStats.
+func (c *SRTClient) LiveStats() abrSample {
+	s := abrSample{Connected: c.connected.Load()}
+	if live := c.live.Load(); live != nil && s.Connected {
+		s = *live
+		s.Connected = true
+	}
+	return s
+}
+
 func (c *SRTClient) Reconnects() uint64    { return c.reconnect.Load() }
 func (c *SRTClient) BytesSent() uint64     { return c.bytesSent.Load() }
 func (c *SRTClient) SwapBytesSent() uint64 { return c.bytesSent.Swap(0) }
@@ -109,6 +122,7 @@ func (c *SRTClient) Run(ctx context.Context, chunks <-chan []byte, onConnect fun
 		}
 		attempt = 0
 		c.tracker.Reset()
+		c.live.Store(nil)
 		c.mu.Lock()
 		c.conn = conn
 		c.mu.Unlock()
@@ -124,6 +138,7 @@ func (c *SRTClient) Run(ctx context.Context, chunks <-chan []byte, onConnect fun
 		connCancel()
 		c.connected.Store(false)
 		c.tracker.Reset()
+		c.live.Store(nil)
 		c.mu.Lock()
 		c.conn = nil
 		c.mu.Unlock()
@@ -198,6 +213,13 @@ func (c *SRTClient) pullStats(conn srt.Conn) {
 		s.Accumulated.ByteSent,
 		time.Now(),
 	)
+	c.live.Store(&abrSample{
+		OK:      true,
+		RTTms:   s.Instantaneous.MsRTT,
+		BufMS:   s.Instantaneous.MsSendBuf,
+		PktSent: s.Accumulated.PktSent,
+		PktLoss: s.Accumulated.PktSendLoss,
+	})
 }
 
 // SnapshotStats returns cached interval deltas. Never calls into gosrt or blocks on I/O.

@@ -54,8 +54,10 @@ type rawCamera struct {
 }
 
 type rawEncoder struct {
-	BitrateBPS int `yaml:"bitrate_bps"`
-	GOP        int `yaml:"gop"`
+	BitrateBPS    int  `yaml:"bitrate_bps"`
+	GOP           int  `yaml:"gop"`
+	Adaptive      bool `yaml:"adaptive"`
+	MinBitrateBPS int  `yaml:"min_bitrate_bps"`
 }
 
 type rawSRT struct {
@@ -67,15 +69,23 @@ type rawSRT struct {
 	QueueMS         int    `yaml:"queue_ms"`
 }
 
+// The lowest bitrate the adaptive controller goes to when none is configured.
+// 720p at 20 frames a second is still readable at this rate.
+const defaultMinBitrateBPS = 300_000
+
 // File is a validated video configuration (separate YAML file).
 type File struct {
-	Path            string
-	Enabled         bool
-	CameraDevice    string // "auto" or /dev/videoN
-	Width           int
-	Height          int
-	FPS             int
-	BitrateBPS      int
+	Path         string
+	Enabled      bool
+	CameraDevice string // "auto" or /dev/videoN
+	Width        int
+	Height       int
+	FPS          int
+	BitrateBPS   int
+	// Adaptive lets the bitrate move between MinBitrateBPS and BitrateBPS with
+	// the state of the link (abr.go). Off, the bitrate is fixed at BitrateBPS.
+	Adaptive        bool
+	MinBitrateBPS   int
 	GOP             int
 	SRTAddress      string
 	StreamID        string
@@ -153,6 +163,16 @@ func validate(in rawVideo) (*File, error) {
 	if in.Encoder.GOP > 0 {
 		f.GOP = in.Encoder.GOP
 	}
+	if in.Encoder.MinBitrateBPS < 0 {
+		return nil, fmt.Errorf("%w: encoder.min_bitrate_bps must not be negative", ErrInvalidConfig)
+	}
+	f.Adaptive = in.Encoder.Adaptive
+	f.MinBitrateBPS = in.Encoder.MinBitrateBPS
+	if f.MinBitrateBPS == 0 {
+		f.MinBitrateBPS = defaultMinBitrateBPS
+	}
+	// A floor above the ceiling leaves nothing to adapt: the bitrate is fixed.
+	f.MinBitrateBPS = min(f.MinBitrateBPS, f.BitrateBPS)
 	f.SRTAddress = strings.TrimSpace(in.SRT.Address)
 	f.StreamID = strings.TrimSpace(in.SRT.StreamID)
 	f.Passphrase = in.SRT.Passphrase

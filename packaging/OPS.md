@@ -89,15 +89,31 @@ sudo ./installer/install.sh --status
 
 ### Status line (video)
 
-Every `status_interval` (10 s): state, fps, app bytes/s, `srt_connected`, `srt_rtt_ms`, interval loss/retrans, `srt_send_buf`, reconnects, `auth=`, `token_errors`.
+Every `status_interval` (10 s): state, fps, app bytes/s, `srt_connected`, `srt_rtt_ms`, interval loss/retrans, `srt_send_buf`, reconnects, `auth=`, `token_errors`, `bitrate_bps` (the encoder target right now), `adaptive`.
+
+### Adaptive bitrate
+
+With `encoder.adaptive: true` the encoder target moves between `encoder.min_bitrate_bps` (default 300000) and `encoder.bitrate_bps`. Every change is one line:
+
+`event=bitrate_change from=2000000 to=1200000 reason=rtt srt_rtt_ms=… rtt_base_ms=… send_buf_ms=… loss_pct=…`
+
+| `reason` | Meaning |
+|---|---|
+| `rtt` | Round-trip time rose well above the lowest seen in the last one to two minutes |
+| `buffer` | More video is waiting unacknowledged than the link is clearing |
+| `loss` | 5 % or more of the packets were reported lost (15 % cuts harder) |
+| `disconnected` | The SRT connection is down |
+| `recovered` | 5 s without any of the above: one step up (a twentieth of `bitrate_bps`) |
+
+A cut is to 80 % (or 60 % when the sign is strong), at most once every 3 s. From the floor back to the top takes about a minute and a half on a healthy link. To switch it off on one Pi: set `adaptive: false` in `/etc/mavlink-device-agent/video.yaml` and restart `mavlink-device-agent-video` (the next install from a package turns it on again).
 
 ## هـ) عیب‌یابی uplink ویدیو
 
 | Symptom | Meaning | Action |
 |---|---|---|
-| `srt_rtt_ms` keeps rising (seconds) | Send queue building on a slow link | Lower `encoder.bitrate_bps`, restart unit |
+| `srt_rtt_ms` keeps rising (seconds) | Send queue building on a slow link | With `adaptive=true` the bitrate comes down by itself (look for `bitrate_change`); otherwise lower `encoder.bitrate_bps`, restart unit |
 | `srt_interval_loss` ≈ packets sent in the interval | Almost everything needs ARQ / is dropped | Lower bitrate; check LTE/Wi-Fi |
-| `srt_send_buf` stuck in hundreds of KB | >1 s of video buffered in SRT | Lower bitrate; Phase 5 controller will automate this |
+| `srt_send_buf` stuck in hundreds of KB | >1 s of video buffered in SRT | Same as above; if `bitrate_bps` is already at the floor the link cannot carry video at all |
 | Grey / broken picture with moderate loss | `latency_ms` too low for RTT | Raise latency (see rule of thumb) |
 
 ```bash

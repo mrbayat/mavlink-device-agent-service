@@ -32,12 +32,14 @@ type Supervisor struct {
 	deviceExists  func(string) bool
 	startRunner   func(context.Context, runnerArgs) (*RunnerProc, error)
 	newSRT        func() srtDialer
+	abrTick       time.Duration
 
 	state        atomic.Value // State
 	restarts     atomic.Uint64
 	fpsMilli     atomic.Uint64
 	camera       atomic.Value // string
 	forceIDRReqs atomic.Uint64
+	bitrate      atomic.Int64 // encoder target in bit/s; moves only when cfg.Adaptive
 
 	runnerMu sync.Mutex
 	runner   *RunnerProc
@@ -49,6 +51,7 @@ type srtDialer interface {
 	Reconnects() uint64
 	SwapBytesSent() uint64
 	SnapshotStats() (rtt float64, retrans, loss, byteBuf uint64, sendRate float64, ok bool)
+	LiveStats() abrSample
 	Close()
 }
 
@@ -62,6 +65,8 @@ func NewSupervisor(cfg *File, scriptPath string, stderr io.Writer) *Supervisor {
 	}
 	s.state.Store(StateWaitingCamera)
 	s.camera.Store("")
+	s.bitrate.Store(int64(cfg.BitrateBPS))
+	s.abrTick = abrTick
 	s.resolveCamera = ResolveCamera
 	s.deviceExists = DeviceExists
 	s.startRunner = startRunner
@@ -132,6 +137,9 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	lastByte.Store(time.Now().UnixNano())
 
 	go s.statusLoop(ctx, srtClient, queue, &appBytes)
+	if s.cfg.Adaptive {
+		go s.abrLoop(ctx, srtClient, s.abrTick)
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -159,7 +167,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			Width:     s.cfg.Width,
 			Height:    s.cfg.Height,
 			FPS:       s.cfg.FPS,
-			Bitrate:   s.cfg.BitrateBPS,
+			Bitrate:   int(s.bitrate.Load()),
 			GOP:       s.cfg.GOP,
 			IDRMethod: s.cfg.IDRMethod,
 		})
@@ -293,6 +301,44 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 }
 
+// abrLoop moves the encoder target with the state of the link (abr.go). The
+// runner takes a new target without a restart; one that starts later starts at
+// the current target.
+func (s *Supervisor) abrLoop(ctx context.Context, srtClient srtDialer, tick time.Duration) {
+	ctl := newABRController(s.cfg.MinBitrateBPS, s.cfg.BitrateBPS, s.cfg.Latency)
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	everConnected := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			sample := srtClient.LiveStats()
+			if !everConnected {
+				// Not having connected yet says nothing about the link.
+				if !sample.Connected {
+					continue
+				}
+				everConnected = true
+			}
+			before := ctl.Target()
+			target, v := ctl.Step(sample, now)
+			if target == before {
+				continue
+			}
+			s.bitrate.Store(int64(target))
+			if r := s.getRunner(); r != nil {
+				_ = r.SetBitrate(target)
+			}
+			s.log.event("event", "bitrate_change",
+				"from", strconv.Itoa(before), "to", strconv.Itoa(target), "reason", v.Reason,
+				"srt_rtt_ms", fmt.Sprintf("%.2f", v.RTTms), "rtt_base_ms", fmt.Sprintf("%.2f", v.BaseMS),
+				"send_buf_ms", strconv.FormatUint(v.BufMS, 10), "loss_pct", fmt.Sprintf("%.1f", v.LossPct))
+		}
+	}
+}
+
 // statusLoop emits one status line every StatusInterval using only cached SRT stats
 // (SnapshotStats never blocks on network I/O). Wall-clock scheduling avoids catch-up doubles.
 func (s *Supervisor) statusLoop(ctx context.Context, srtClient srtDialer, queue *DropOldestQueue, appBytes *atomic.Uint64) {
@@ -360,6 +406,8 @@ func (s *Supervisor) emitStatus(srtClient srtDialer, queue *DropOldestQueue, app
 		"stats_ok", strconv.FormatBool(sok),
 		"auth", authMode,
 		"token_errors", strconv.FormatUint(tokenErrs, 10),
+		"bitrate_bps", strconv.FormatInt(s.bitrate.Load(), 10),
+		"adaptive", strconv.FormatBool(s.cfg.Adaptive),
 	)
 }
 
