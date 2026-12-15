@@ -99,8 +99,8 @@ With `encoder.adaptive: true` the encoder target moves between `encoder.min_bitr
 
 | `reason` | Meaning |
 |---|---|
-| `rtt` | Round-trip time rose well above the lowest seen in the last one to two minutes |
-| `buffer` | More video is waiting unacknowledged than the link is clearing |
+| `rtt` | Round-trip time rose well above what was usual in the last minute (`rtt_base_ms`, the lower quartile). A link whose delay is high or unsteady for other reasons is not answered with a worse picture |
+| `buffer` | More video is waiting unacknowledged than `srt.latency_ms` allows; the picture is breaking |
 | `loss` | 5 % or more of the packets were reported lost (15 % cuts harder) |
 | `disconnected` | The SRT connection is down |
 | `recovered` | 5 s without any of the above: one step up (a twentieth of `bitrate_bps`) |

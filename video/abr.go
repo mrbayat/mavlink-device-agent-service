@@ -2,6 +2,7 @@ package video
 
 import (
 	"math"
+	"slices"
 	"time"
 )
 
@@ -15,9 +16,10 @@ import (
 // again slowly when it is.
 //
 // What it looks at, all from the SRT connection to the Video Service:
-//   - round-trip time against the lowest seen lately: queues on the path make
-//     it grow before anything is lost;
-//   - how much video waits unacknowledged in the send buffer;
+//   - round-trip time against what has been usual lately: a queue that our
+//     own video builds makes it grow within seconds, before anything is lost;
+//   - how much video waits unacknowledged in the send buffer, against the SRT
+//     latency: beyond that the picture breaks whatever the cause;
 //   - the share of packets reported lost. The thresholds for loss are high on
 //     purpose: radio links lose a few percent at random with capacity to
 //     spare, and treating that as congestion would pin the picture at its
@@ -28,6 +30,16 @@ import (
 // is back at once. Measured on the lab Wi-Fi, reacting to single readings kept
 // a link that carries 2 Mbit/s without loss at about half of that. A link that
 // is really too small for the bitrate shows the sign in every reading.
+//
+// "Usual" is the lower quartile of the last minute, not the minimum. On a Wi-Fi
+// or LTE link the round-trip time is not a level with spikes but a wide band:
+// measured on the lab Wi-Fi, it sat between 180 and 300 ms for minutes, with
+// dips to 33 and peaks of 860, while only 0.3 Mbit/s was being sent and nothing
+// was lost. Against the minimum, all of that read as congestion and held the
+// bitrate at the floor for no gain. Delay that the video causes itself rises
+// far faster than the quartile of a minute can follow, so it still stands out;
+// and the lower quartile, unlike the median, is not pulled up by half a minute
+// of real congestion, so the climb back out of it is still watched.
 //
 // The Video Service and the Router are on the same host, so the SRT round-trip
 // time is also a close reading of the path MAVLink takes.
@@ -50,9 +62,8 @@ const (
 	abrLossSeverePct = 15.0
 	abrLossMinSent   = 20 // packets in a tick below which a loss share means nothing
 
-	// The lowest round-trip time is taken over the current and the previous
-	// window, so it follows a path that really changed within two windows.
-	abrBaselineWindow = time.Minute
+	// Readings (seconds) the usual round-trip time is taken over.
+	abrBaselineReadings = 60
 )
 
 // abrSample is one reading of the SRT connection.
@@ -70,8 +81,9 @@ type abrController struct {
 	latencyMS float64
 	target    int
 
-	baseCur, basePrev float64
-	baseSince         time.Time
+	rtts    [abrBaselineReadings]float64 // ring of the latest readings
+	rttN    int                          // how many are filled
+	rttNext int
 
 	haveCounters       bool
 	lastSent, lastLoss uint64
@@ -101,8 +113,6 @@ func newABRController(minBPS, maxBPS int, latency time.Duration) *abrController 
 		max:       maxBPS,
 		latencyMS: float64(latency / time.Millisecond),
 		target:    maxBPS,
-		baseCur:   math.Inf(1),
-		basePrev:  math.Inf(1),
 	}
 }
 
@@ -120,7 +130,7 @@ func (c *abrController) Step(s abrSample, now time.Time) (int, abrVerdict) {
 	}
 
 	v.RTTms, v.BufMS = s.RTTms, s.BufMS
-	v.BaseMS = c.baseline(s.RTTms, now)
+	v.BaseMS = c.baseline(s.RTTms)
 	v.LossPct = c.lossPct(s)
 
 	severeRTT := v.BaseMS + math.Max(250, 2*v.BaseMS)
@@ -136,7 +146,7 @@ func (c *abrController) Step(s abrSample, now time.Time) (int, abrVerdict) {
 		reason, strong = "loss", true
 	case s.RTTms > mildRTT:
 		reason = "rtt"
-	case buf > 0.75*c.latencyMS:
+	case buf > c.latencyMS:
 		reason = "buffer"
 	case v.LossPct >= abrLossMildPct:
 		reason = "loss"
@@ -181,20 +191,19 @@ func (c *abrController) lower(factor float64, reason string, v abrVerdict, now t
 	return c.target, v
 }
 
-// baseline returns the lowest round-trip time of the current and the previous window.
-func (c *abrController) baseline(rtt float64, now time.Time) float64 {
-	if c.baseSince.IsZero() {
-		c.baseSince = now
+// baseline returns the usual round-trip time: the lower quartile of the last
+// minute, taken before this reading is added to it.
+func (c *abrController) baseline(rtt float64) float64 {
+	base := rtt
+	if c.rttN > 0 {
+		sorted := slices.Clone(c.rtts[:c.rttN])
+		slices.Sort(sorted)
+		base = sorted[c.rttN/4]
 	}
-	if now.Sub(c.baseSince) >= abrBaselineWindow {
-		c.basePrev, c.baseCur, c.baseSince = c.baseCur, math.Inf(1), now
-	}
-	if rtt > 0 && rtt < c.baseCur {
-		c.baseCur = rtt
-	}
-	base := math.Min(c.baseCur, c.basePrev)
-	if math.IsInf(base, 1) {
-		return rtt
+	if rtt > 0 {
+		c.rtts[c.rttNext] = rtt
+		c.rttNext = (c.rttNext + 1) % abrBaselineReadings
+		c.rttN = min(c.rttN+1, abrBaselineReadings)
 	}
 	return base
 }

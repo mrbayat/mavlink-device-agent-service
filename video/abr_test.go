@@ -227,3 +227,60 @@ func TestABRFloorAboveCeilingMeansFixed(t *testing.T) {
 		}
 	}
 }
+
+// wideBand is the lab Wi-Fi as logged on 2026-12-15 around 07:50: mostly 180 to
+// 300 ms, now and then a dip to 33-55 ms or a peak up to 860 ms, nothing lost.
+func wideBand(i int) float64 {
+	x := float64((i*7919+13)%1000) / 1000 // fixed, well mixed sequence
+	switch {
+	case i%12 == 5:
+		return 33 + 22*x
+	case i%8 == 3:
+		return 320 + 540*x
+	default:
+		return 180 + 120*x
+	}
+}
+
+// A link whose delay is high and unsteady, but not because of our video, must
+// not be answered by sending the worst picture.
+func TestABRUnsteadyDelayThatIsNotOursKeepsTheBitrate(t *testing.T) {
+	r := newABRRig(t)
+	lowest := abrTestMax
+	for i := 0; i < 600; i++ {
+		rtt := wideBand(i)
+		r.run(1, rtt, uint64(rtt), 0)
+		lowest = min(lowest, r.c.Target())
+	}
+	if r.c.Target() != abrTestMax || lowest < 1_600_000 || len(r.log) > 6 {
+		t.Fatalf("ends at %d, lowest %d, %d changes in 10 minutes", r.c.Target(), lowest, len(r.log))
+	}
+}
+
+// The first seconds of that morning, reading by reading: the service started
+// into the unsteady link and went to the floor within 40 s.
+func TestABRStartingIntoAnUnsteadyLink(t *testing.T) {
+	r := newABRRig(t)
+	for _, rtt := range []float64{262, 420, 363, 317, 227, 260, 226, 276, 222, 213, 302, 183, 204, 231, 269} {
+		r.run(1, rtt, uint64(rtt), 0)
+		r.run(2, 200+rtt/10, 200, 0)
+	}
+	if got := r.c.Target(); got < 1_600_000 {
+		t.Fatalf("target %d after 45 s", got)
+	}
+}
+
+// On that same unsteady link, delay that our own video causes still shows.
+func TestABRCongestionOnTopOfUnsteadyDelayIsStillCut(t *testing.T) {
+	r := newABRRig(t)
+	for i := 0; i < 120; i++ {
+		rtt := wideBand(i)
+		r.run(1, rtt, uint64(rtt), 0)
+	}
+	before := r.c.Target()
+	// The queue our video builds: every reading far above the band.
+	r.run(4, 1200, 1200, 0)
+	if got := r.c.Target(); got >= before {
+		t.Fatalf("target %d -> %d after 4 s at 1200 ms", before, got)
+	}
+}
