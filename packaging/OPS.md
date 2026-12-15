@@ -105,7 +105,7 @@ With `encoder.adaptive: true` the encoder target moves between `encoder.min_bitr
 | `disconnected` | The SRT connection is down |
 | `recovered` | 5 s without any of the above: one step up (a twentieth of `bitrate_bps`) |
 
-A cut is to 80 % (or 60 % when the sign is strong), at most once every 3 s. From the floor back to the top takes about a minute and a half on a healthy link. To switch it off on one Pi: set `adaptive: false` in `/etc/mavlink-device-agent/video.yaml` and restart `mavlink-device-agent-video` (the next install from a package turns it on again).
+A sign must last before it counts: 3 s in a row, or 2 s when it is strong. A stall of a second, as Wi-Fi and radio links have whatever is sent, changes nothing. Then the cut is to 80 % (60 % when the sign is strong or the connection is down), at most once every 3 s. From the floor back to the top takes about a minute and a half on a healthy link. To switch it off on one Pi: set `adaptive: false` in `/etc/mavlink-device-agent/video.yaml` and restart `mavlink-device-agent-video` (the next install from a package turns it on again).
 
 ## هـ) عیب‌یابی uplink ویدیو
 

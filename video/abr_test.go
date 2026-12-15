@@ -75,9 +75,13 @@ func TestABRRandomLossBelowThresholdIsIgnored(t *testing.T) {
 func TestABRRisingRTTLowersBitrateThenHolds(t *testing.T) {
 	r := newABRRig(t)
 	r.run(10, 30, 50, 0)
-	r.run(1, 120, 50, 0) // above 30 + max(60, 15)
+	r.run(abrMildReadings-1, 120, 50, 0) // above 30 + max(60, 15)
+	if got := r.c.Target(); got != abrTestMax {
+		t.Fatalf("cut before the sign had lasted: %d", got)
+	}
+	r.run(1, 120, 50, 0)
 	if got := r.c.Target(); got != 1_600_000 {
-		t.Fatalf("after one mild reading: %d, want 1600000", got)
+		t.Fatalf("after %d mild readings: %d, want 1600000", abrMildReadings, got)
 	}
 	// The encoder has not followed yet: no second cut inside the hold time.
 	r.run(2, 120, 50, 0)
@@ -92,10 +96,10 @@ func TestABRRisingRTTLowersBitrateThenHolds(t *testing.T) {
 
 func TestABRSevereSignsCutHarder(t *testing.T) {
 	for name, feed := range map[string]func(*abrRig){
-		"rtt":    func(r *abrRig) { r.run(1, 400, 50, 0) }, // above 30 + max(250, 60)
-		"buffer": func(r *abrRig) { r.run(1, 30, 700, 0) }, // above 1.5 x 400 ms
-		"loss":   func(r *abrRig) { r.run(1, 30, 50, 20) }, // above 15 %
-		"gone":   func(r *abrRig) { r.disconnected(1) },    // connection lost
+		"rtt":    func(r *abrRig) { r.run(abrSevereReadings, 400, 50, 0) }, // above 30 + max(250, 60)
+		"buffer": func(r *abrRig) { r.run(abrSevereReadings, 30, 700, 0) }, // above 1.5 x 400 ms
+		"loss":   func(r *abrRig) { r.run(abrSevereReadings, 30, 50, 20) }, // above 15 %
+		"gone":   func(r *abrRig) { r.disconnected(1) },                    // connection lost
 	} {
 		r := newABRRig(t)
 		r.run(10, 30, 50, 0)
@@ -125,6 +129,43 @@ func TestABRStopsAtTheFloorAndClimbsBack(t *testing.T) {
 	r.run(120, 30, 50, 0)
 	if got := r.c.Target(); got != abrTestMax {
 		t.Fatalf("two minutes later: %d, want %d", got, abrTestMax)
+	}
+}
+
+// The lab Wi-Fi as measured on 2026-12-15: every 20 s or so the round-trip time
+// jumps from about 20 ms to several hundred for a second or two and is back.
+// The link carries the full bitrate without loss; the stalls are not congestion.
+func TestABRShortStallsDoNotLowerBitrate(t *testing.T) {
+	r := newABRRig(t)
+	r.run(10, 20, 50, 0)
+	for i := 0; i < 30; i++ {
+		r.run(1, 460, 494, 0)
+		if i%2 == 0 {
+			r.run(1, 185, 153, 0)
+		}
+		r.run(18, 22, 40, 0)
+	}
+	if r.c.Target() != abrTestMax || len(r.log) != 0 {
+		t.Fatalf("target %d, changes %v", r.c.Target(), r.log)
+	}
+}
+
+// A link that is too small shows the sign in every reading, and is cut within
+// seconds: after two readings when the sign is strong, three when it is not.
+func TestABRSustainedCongestionIsCutWithinSeconds(t *testing.T) {
+	r := newABRRig(t)
+	r.run(10, 20, 50, 0)
+	r.run(abrSevereReadings, 900, 900, 0)
+	if got := r.c.Target(); got != 1_200_000 {
+		t.Fatalf("after %d s of a collapsed link: %d", abrSevereReadings, got)
+	}
+	r = newABRRig(t)
+	r.run(10, 20, 50, 0)
+	r.run(1, 120, 50, 0)
+	r.run(1, 900, 900, 0) // one strong reading inside a mild stretch
+	r.run(1, 120, 50, 0)
+	if got := r.c.Target(); got != 1_600_000 {
+		t.Fatalf("after 3 s of trouble: %d, want 1600000", got)
 	}
 }
 

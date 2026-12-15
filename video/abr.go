@@ -23,6 +23,12 @@ import (
 //     spare, and treating that as congestion would pin the picture at its
 //     worst for no gain.
 //
+// A sign has to last before it counts. A Wi-Fi or radio link stalls for a
+// second now and then whatever is sent over it: the round-trip time jumps and
+// is back at once. Measured on the lab Wi-Fi, reacting to single readings kept
+// a link that carries 2 Mbit/s without loss at about half of that. A link that
+// is really too small for the bitrate shows the sign in every reading.
+//
 // The Video Service and the Router are on the same host, so the SRT round-trip
 // time is also a close reading of the path MAVLink takes.
 const (
@@ -30,6 +36,9 @@ const (
 
 	abrMildFactor   = 0.8
 	abrSevereFactor = 0.6
+	// Consecutive readings (seconds) a sign must last before the bitrate is cut.
+	abrMildReadings   = 3
+	abrSevereReadings = 2
 	// The encoder needs 1 to 3 s to follow a new target; cutting again before
 	// the first cut shows would overshoot.
 	abrHold = 3 * time.Second
@@ -69,6 +78,9 @@ type abrController struct {
 
 	holdUntil    time.Time
 	healthySince time.Time
+
+	troubled int // consecutive readings with any sign of trouble
+	severe   int // consecutive readings with a strong sign
 }
 
 // abrVerdict says why the target moved, for the log.
@@ -114,20 +126,38 @@ func (c *abrController) Step(s abrSample, now time.Time) (int, abrVerdict) {
 	severeRTT := v.BaseMS + math.Max(250, 2*v.BaseMS)
 	mildRTT := v.BaseMS + math.Max(60, 0.5*v.BaseMS)
 	buf := float64(s.BufMS)
+	reason, strong := "", false
 	switch {
 	case s.RTTms > severeRTT:
-		return c.lower(abrSevereFactor, "rtt", v, now)
+		reason, strong = "rtt", true
 	case buf > 1.5*c.latencyMS:
-		return c.lower(abrSevereFactor, "buffer", v, now)
+		reason, strong = "buffer", true
 	case v.LossPct >= abrLossSeverePct:
-		return c.lower(abrSevereFactor, "loss", v, now)
+		reason, strong = "loss", true
 	case s.RTTms > mildRTT:
-		return c.lower(abrMildFactor, "rtt", v, now)
+		reason = "rtt"
 	case buf > 0.75*c.latencyMS:
-		return c.lower(abrMildFactor, "buffer", v, now)
+		reason = "buffer"
 	case v.LossPct >= abrLossMildPct:
-		return c.lower(abrMildFactor, "loss", v, now)
+		reason = "loss"
 	}
+	if reason != "" {
+		c.healthySince = time.Time{}
+		c.troubled++
+		if strong {
+			c.severe++
+		} else {
+			c.severe = 0
+		}
+		switch {
+		case c.severe >= abrSevereReadings:
+			return c.lower(abrSevereFactor, reason, v, now)
+		case c.troubled >= abrMildReadings:
+			return c.lower(abrMildFactor, reason, v, now)
+		}
+		return c.target, v
+	}
+	c.troubled, c.severe = 0, 0
 
 	if c.healthySince.IsZero() {
 		c.healthySince = now
